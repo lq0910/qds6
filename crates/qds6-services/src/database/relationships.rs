@@ -48,6 +48,8 @@ pub struct ForeignKey {
 pub struct TableRelationships {
     pub table: TableName,
     pub keys: Vec<ForeignKey>,
+    // 功能：按 schema 和表名保存当前图中各表的备注；时间：2026-11-28；作者：lq。
+    pub comments: BTreeMap<TableName, String>,
 }
 
 /// 功能：数据库行携带字段位置，确保同名约束及复合列的分组正确；时间：2026-11-28；作者：lq。
@@ -145,7 +147,31 @@ impl DatabaseSession {
                 }
             })
             .map_err(safe_error)?;
-        assemble(focus, rows)
+        let mut graph = assemble(focus, rows)?;
+        // 功能：一次批量读取图中表的备注，覆盖无外键的中心表及跨 schema 关联表；时间：2026-11-28；作者：lq。
+        let names: std::collections::BTreeSet<_> = std::iter::once(&graph.table)
+            .chain(graph.keys.iter().flat_map(|key| [&key.source, &key.target]))
+            .collect();
+        let targets = serde_json::Value::Array(names.iter().map(|table| {
+            serde_json::json!({"schema_name": table.schema, "table_name": table.name})
+        }).collect());
+        let comments: Vec<(String, String, String)> = self.runtime.as_ref().expect("live runtime").block_on(async {
+            match &mut *connection {
+                Adapter::Pg(conn) => sqlx::query_as("SELECT wanted.schema_name, wanted.table_name, COALESCE(pg_catalog.obj_description(c.oid, 'pg_class'), '') FROM pg_catalog.jsonb_to_recordset($1::jsonb) AS wanted(schema_name text, table_name text) JOIN pg_catalog.pg_namespace n ON n.nspname = wanted.schema_name JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = wanted.table_name")
+                    .bind(&targets).fetch_all(conn).await,
+                Adapter::MySql(conn) => sqlx::query_as("SELECT CONVERT(t.TABLE_SCHEMA USING utf8mb4) COLLATE utf8mb4_general_ci, CONVERT(t.TABLE_NAME USING utf8mb4) COLLATE utf8mb4_general_ci, CONVERT(t.TABLE_COMMENT USING utf8mb4) COLLATE utf8mb4_general_ci FROM JSON_TABLE(?, '$[*]' COLUMNS(schema_name VARCHAR(255) PATH '$.schema_name', table_name VARCHAR(255) PATH '$.table_name')) AS wanted JOIN information_schema.TABLES t ON t.TABLE_SCHEMA = wanted.schema_name AND t.TABLE_NAME = wanted.table_name")
+                    .bind(&targets).fetch_all(conn).await,
+            }
+        }).map_err(safe_error)?;
+        graph.comments = comments
+            .into_iter()
+            .filter_map(|(schema, name, comment)| {
+                let table = TableName { schema, name };
+                let comment = comment.trim();
+                (names.contains(&table) && !comment.is_empty()).then(|| (table, comment.to_owned()))
+            })
+            .collect();
+        Ok(graph)
     }
 }
 
@@ -203,7 +229,11 @@ fn assemble(table: TableName, rows: Vec<KeyRow>) -> Result<TableRelationships, S
             },
         )
         .collect();
-    Ok(TableRelationships { table, keys })
+    Ok(TableRelationships {
+        table,
+        keys,
+        comments: BTreeMap::new(),
+    })
 }
 
 /// 功能：将 PostgreSQL 动作代码统一为 MySQL 同样的 SQL 关键字；时间：2026-11-28；作者：lq。
@@ -296,17 +326,45 @@ mod tests {
         db.query(&format!("CREATE TABLE {parent} (tenant_id INT NOT NULL, id INT NOT NULL, PRIMARY KEY (tenant_id, id))")).unwrap();
         db.query(&format!("CREATE TABLE {order} (tenant_id INT NOT NULL, id INT NOT NULL, parent_id INT, previous_id INT, PRIMARY KEY (tenant_id, id), CONSTRAINT {parent_key} FOREIGN KEY (tenant_id, parent_id) REFERENCES {parent} (tenant_id, id) ON UPDATE CASCADE ON DELETE CASCADE, FOREIGN KEY (tenant_id, previous_id) REFERENCES {order} (tenant_id, id))")).unwrap();
         db.query(&format!("CREATE TABLE {detail} (id INT PRIMARY KEY, tenant_id INT, order_id INT, FOREIGN KEY (tenant_id, order_id) REFERENCES {order} (tenant_id, id))")).unwrap();
-        let result = db.table_relationships(&table);
-        for object in [&detail, &order, &parent] {
-            db.query(&format!("DROP TABLE {object}")).unwrap();
+        // 功能：验证中心表和关联表备注，以及无备注和无外键的情况；时间：2026-11-28；作者：lq。
+        for (target, comment) in [(&order, "订单"), (&parent, "上级记录")] {
+            let sql = if protocol == Protocol::PostgreSql {
+                format!("COMMENT ON TABLE {target} IS '{comment}'")
+            } else {
+                format!("ALTER TABLE {target} COMMENT = '{comment}'")
+            };
+            db.query(&sql).unwrap();
         }
+        let result = db.table_relationships(&table);
+        db.query(&format!("DROP TABLE {detail}; DROP TABLE {order}"))
+            .unwrap();
+        let parent_table = Table {
+            name: format!("parent_{}", &tag[..10]),
+            ..table
+        };
+        let isolated = db.table_relationships(&parent_table).unwrap();
+        assert!(isolated.keys.is_empty());
+        assert_eq!(
+            isolated.comments.get(&isolated.table).map(String::as_str),
+            Some("上级记录")
+        );
+        db.query(&format!("DROP TABLE {parent}")).unwrap();
         let result = result.unwrap();
         assert_eq!(result.keys.len(), 3);
+        assert_eq!(
+            result.comments.get(&result.table).map(String::as_str),
+            Some("订单")
+        );
+        assert_eq!(result.comments.len(), 2);
         let outgoing = result
             .keys
             .iter()
             .find(|key| key.name == parent_key)
             .unwrap();
+        assert_eq!(
+            result.comments.get(&outgoing.target).map(String::as_str),
+            Some("上级记录")
+        );
         assert_eq!(
             outgoing
                 .columns

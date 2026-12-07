@@ -1,7 +1,7 @@
 //! 功能：原生 GPUI 外键关系图，支持字段映射、约束规则和打开表结构；时间：2026-11-28；作者：lq。
 
 use super::*;
-use gpui_kit::component::WindowExt;
+use gpui_kit::component::{WindowExt, tooltip::Tooltip};
 use qds6_services::database::{ForeignKey, TableName, TableRelationships};
 use std::{collections::BTreeMap, sync::Weak};
 
@@ -195,6 +195,13 @@ impl RelationshipGraph {
             &relation.expect("neighbor node").table
         };
         let target = table.clone();
+        // 功能：优先在表名下显示备注，悬停可查看全文与所属 schema；时间：2026-11-28；作者：lq。
+        let comment = self.data.comments.get(table);
+        let subtitle = comment.map_or_else(
+            || table.schema.clone(),
+            |text| text.split_whitespace().collect::<Vec<_>>().join(" "),
+        );
+        let tooltip = comment.map_or_else(|| table.to_string(), |text| format!("{table}\n{text}"));
         let selected = node.is_some() && self.selected == node;
         let description = if is_center {
             relation.map_or_else(
@@ -288,10 +295,12 @@ impl RelationshipGraph {
             )
             .child(
                 div()
+                    .id("relationship-table-subtitle")
                     .text_xs()
                     .truncate()
                     .text_color(cx.theme().muted_foreground)
-                    .child(table.schema.clone()),
+                    .child(subtitle)
+                    .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx)),
             )
             .child(
                 div()
