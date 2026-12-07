@@ -50,19 +50,9 @@ fn bytes(value: f64) -> String {
 
 impl ServerWorkspace {
     /// 功能：接收后台监控句柄，仅在快照代次变化时刷新界面；时间：2026-11-11；作者：lq。
-    pub(crate) fn attach_monitor(
-        &mut self,
-        monitor: Result<Monitor, String>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn attach_monitor(&mut self, monitor: Monitor, cx: &mut Context<Self>) {
         self.monitoring.visible = true;
-        match monitor {
-            Ok(monitor) => self.monitoring.monitor = Some(monitor),
-            Err(error) => {
-                self.monitoring.state.error = Some(format!("状态连接不可用：{error}"));
-                return;
-            }
-        }
+        self.monitoring.monitor = Some(monitor);
         self.monitoring.task = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -108,7 +98,7 @@ impl ServerWorkspace {
                         this.monitoring.state = state;
                         cx.notify();
                     }
-                    this.monitoring.state.error.is_none()
+                    this.monitoring.state.error.is_none() || this.monitoring.state.reconnecting
                 });
                 if !matches!(result, Ok(true)) {
                     break;
@@ -177,7 +167,9 @@ impl ServerWorkspace {
                             } else {
                                 cx.theme().muted_foreground
                             })
-                            .child(if state.error.is_some() {
+                            .child(if state.reconnecting {
+                                "重连中"
+                            } else if state.error.is_some() {
                                 "已停止"
                             } else if state.snapshot.is_some() {
                                 "每 3 秒"
@@ -215,11 +207,11 @@ impl ServerWorkspace {
                 .child(div().text_color(cx.theme().muted_foreground).child(
                     if let Some(at) = state.sampled_at {
                         format!(
-                            "以下为最后成功数据，已过期 · {} 秒前；重新连接可恢复采集",
+                            "以下为最后成功数据，已过期 · {} 秒前",
                             at.elapsed().as_secs()
                         )
                     } else {
-                        "终端和文件可继续使用；重新连接可重试采集".into()
+                        "终端和文件使用独立连接".into()
                     },
                 ));
         }

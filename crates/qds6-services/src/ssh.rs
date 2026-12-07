@@ -24,8 +24,38 @@ pub enum SshError {
     UnknownHost { fingerprint: String },
     #[error("主机密钥已变化，连接被阻止。当前指纹：{fingerprint}；请核实服务端后手动移除旧记录")]
     ChangedHost { fingerprint: String },
+    // 功能：区分可重试的网络错误与需要人工处理的认证和指纹错误；时间：2026-12-07；作者：lq。
+    #[error("{0}")]
+    Network(String),
     #[error("{0}")]
     Other(String),
+}
+
+/// 功能：后台重新认证并为 SSH 通道持有本次连接的跳板；时间：2026-12-07；作者：lq。
+pub type Reconnect =
+    Arc<dyn Fn() -> Result<(Session, Option<Arc<TunnelLease>>), SshError> + Send + Sync>;
+
+/// 功能：断网时按 1、2、4、8、16、30 秒退避，恢复后重新计时；时间：2026-12-07；作者：lq。
+pub fn retry_delay(attempt: u32) -> Duration {
+    Duration::from_secs((1 << attempt.min(5)).min(30))
+}
+
+/// 功能：识别 libssh2 的 socket、超时以及已关闭通道错误；时间：2026-12-07；作者：lq。
+pub fn connection_lost(error: &ssh2::Error) -> bool {
+    matches!(
+        error.code(),
+        ssh2::ErrorCode::Session(-1 | -7 | -9 | -13 | -26 | -27 | -30 | -43 | -45)
+            | ssh2::ErrorCode::SFTP(6 | 7)
+    )
+}
+
+/// 功能：保留连接错误的可重试分类，通道权限或协议拒绝仍显示具体操作；时间：2026-12-07；作者：lq。
+pub(crate) fn connection_error(error: ssh2::Error, message: &str) -> SshError {
+    if connection_lost(&error) {
+        SshError::Network(message.into())
+    } else {
+        SshError::Other(message.into())
+    }
 }
 
 /// 功能：经过确认的指纹记录，按主机及端口分别保存；时间：2026-11-10；作者：lq。
@@ -63,7 +93,7 @@ pub fn tcp_connect(host: &str, port: u16) -> Result<TcpStream, SshError> {
     let start = Instant::now();
     let addresses = (host, port)
         .to_socket_addrs()
-        .map_err(|_| SshError::Other("主机解析失败".into()))?;
+        .map_err(|_| SshError::Network("主机解析失败".into()))?;
     for address in addresses.take(8) {
         let remaining = Duration::from_secs(12).saturating_sub(start.elapsed());
         if remaining.is_zero() {
@@ -76,7 +106,7 @@ pub fn tcp_connect(host: &str, port: u16) -> Result<TcpStream, SshError> {
             return Ok(socket);
         }
     }
-    Err(SshError::Other("TCP 连接失败或超时".into()))
+    Err(SshError::Network("TCP 连接失败或超时".into()))
 }
 
 /// 功能：握手后先验证指纹，再发送任何认证秘密；仅后台调用；时间：2026-11-10；作者：lq。
@@ -96,6 +126,24 @@ pub fn connect(
     )
 }
 
+/// 功能：直连或经已建立的回环跳板认证，始终核验目标主机身份；时间：2026-12-07；作者：lq。
+pub fn connect_via(
+    profile: &ConnectionProfile,
+    secret: &str,
+    known_hosts: &Path,
+    tunnel: Option<&TunnelLease>,
+) -> Result<Session, SshError> {
+    match tunnel {
+        Some(tunnel) => connect_socket(
+            profile,
+            Some(secret),
+            known_hosts,
+            tcp_connect("127.0.0.1", tunnel.port)?,
+        ),
+        None => connect(profile, Some(secret), known_hosts),
+    }
+}
+
 /// 功能：对已建立的回环/直连 socket 校验原目标身份，不以回环地址替代主机身份；时间：2026-11-10；作者：lq。
 pub fn connect_socket(
     profile: &ConnectionProfile,
@@ -111,7 +159,7 @@ pub fn connect_socket(
     session.set_timeout(12_000);
     session
         .handshake()
-        .map_err(|_| SshError::Other("SSH 握手失败".into()))?;
+        .map_err(|error| connection_error(error, "SSH 握手失败"))?;
     let hash = session
         .host_key_hash(ssh2::HashType::Sha256)
         .ok_or_else(|| SshError::Other("服务器没有可用主机指纹".into()))?;
@@ -135,7 +183,9 @@ pub fn connect_socket(
     } else {
         session.userauth_password(&profile.username, secret.unwrap_or(""))
     };
-    result.map_err(|_| SshError::Other("SSH 认证失败，请检查用户名、密码、私钥或 Agent".into()))?;
+    result.map_err(|error| {
+        connection_error(error, "SSH 认证失败，请检查用户名、密码、私钥或 Agent")
+    })?;
     if !session.authenticated() {
         return Err(SshError::Other("SSH 未通过认证".into()));
     }

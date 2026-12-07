@@ -141,7 +141,12 @@ impl Client {
                 self.mkdir_for_upload(&temporary.join(directory))?;
             }
             for file in &plan.files {
-                self.upload_file(&local.join(file), &temporary.join(file), progress, false)?;
+                // 功能：新目录已整体暂存，子文件排他写入，无需逐个检查目标或二次重命名；时间：2026-12-07；作者：lq。
+                progress.check()?;
+                let (mut input, length) = upload_source(&local.join(file))?;
+                self.write_upload(&mut input, length, &temporary.join(file), 0o644, progress)?
+                    .close()
+                    .map_err(|_| "远程关闭失败")?;
             }
             progress.check()?;
             self.rename(&temporary, remote)
@@ -149,10 +154,28 @@ impl Client {
         if let Err(error) = result {
             // 功能：仅清理本次 UUID 暂存树，绝不删除原有同名目标；时间：2026-11-11；作者：lq。
             for file in plan.files.iter().rev() {
-                let _ = self.sftp.unlink(&temporary.join(file));
+                if self
+                    .sftp
+                    .unlink(&temporary.join(file))
+                    .is_err_and(|e| ssh::connection_lost(&e))
+                {
+                    return Err(format!(
+                        "{error}；连接已中断，暂存目录可能需要清理：{}",
+                        temporary.display()
+                    ));
+                }
             }
             for directory in plan.directories.iter().rev() {
-                let _ = self.sftp.rmdir(&temporary.join(directory));
+                if self
+                    .sftp
+                    .rmdir(&temporary.join(directory))
+                    .is_err_and(|e| ssh::connection_lost(&e))
+                {
+                    return Err(format!(
+                        "{error}；连接已中断，暂存目录可能需要清理：{}",
+                        temporary.display()
+                    ));
+                }
             }
             return Err(if self.sftp.lstat(&temporary).is_ok() {
                 format!("{error}；暂存目录清理失败：{}", temporary.display())
@@ -197,6 +220,8 @@ impl Client {
                     None => self.mkdir_for_upload(&path)?,
                 }
             }
+            // 功能：同一目录批次只协商一次原子重命名子通道；时间：2026-12-07；作者：lq。
+            let mut rename = None;
             for file in &plan.files {
                 progress.check()?;
                 let source = local.join(file);
@@ -222,7 +247,7 @@ impl Client {
                     progress.completed.fetch_add(bytes, Ordering::Relaxed);
                     continue;
                 }
-                self.upload_file(&source, &target, progress, false)?;
+                self.upload_file(&source, &target, progress, false, &mut rename)?;
                 progress
                     .published
                     .lock()

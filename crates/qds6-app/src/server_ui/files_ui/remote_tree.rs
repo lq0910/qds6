@@ -178,6 +178,23 @@ impl ServerWorkspace {
         self.rebuild_remote_tree(true, cx);
     }
 
+    /// 功能：恢复 SFTP 后重读先前失败且仍展开的目录节点；时间：2026-12-07；作者：lq。
+    pub(super) fn refresh_failed_tree_nodes(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tree = &mut self.services.files.remote_tree;
+        let failed = std::mem::take(&mut tree.errors);
+        let expanded: Vec<_> = failed
+            .into_keys()
+            .filter(|path| tree.expanded.contains(path))
+            .collect();
+        for path in expanded {
+            self.load_remote_tree_directory(path, window, cx);
+        }
+    }
+
     /// 功能：展开只改变树结构，目录行单击才导航列表；失败可收起再展开重试；时间：2026-11-12；作者：lq。
     fn set_remote_tree_expanded(
         &mut self,
@@ -214,6 +231,7 @@ impl ServerWorkspace {
         }
         cx.spawn_in(window, async move |this, cx| {
             let requested = path.clone();
+            let source = Arc::downgrade(&client);
             let result = cx
                 .background_spawn(async move {
                     client
@@ -223,6 +241,15 @@ impl ServerWorkspace {
                 })
                 .await;
             let _ = this.update_in(cx, |this, _, cx| {
+                // 功能：忽略旧 SSH 会话返回的目录节点，防止覆盖重连后的列表；时间：2026-12-07；作者：lq。
+                if !this
+                    .services
+                    .sftp
+                    .as_ref()
+                    .is_some_and(|client| source.ptr_eq(&Arc::downgrade(client)))
+                {
+                    return;
+                }
                 let reveal = this.services.files.remote.current.starts_with(&requested);
                 let tree = &mut this.services.files.remote_tree;
                 tree.loading.remove(&requested);

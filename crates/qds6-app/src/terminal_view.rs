@@ -142,6 +142,8 @@ impl TerminalView {
         let model = session.model.clone();
         let refresh = cx.spawn(async move |this, cx| {
             let mut revision = 0;
+            // 功能：连接状态变化清除旧键盘错误，避免挡住自动重连反馈；时间：2026-12-07；作者：lq。
+            let mut connection_status = String::new();
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(33))
@@ -150,9 +152,16 @@ impl TerminalView {
                     continue;
                 };
                 let changed = terminal.revision();
+                let status_changed = terminal.status != connection_status;
+                if status_changed {
+                    connection_status.clone_from(&terminal.status);
+                }
                 drop(terminal);
                 if this
-                    .update(cx, |_, cx| {
+                    .update(cx, |this, cx| {
+                        if status_changed {
+                            this.status.clear();
+                        }
                         if changed != revision {
                             cx.notify();
                         }
@@ -374,7 +383,7 @@ impl Render for TerminalView {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .frame();
-        let status = if self.status.is_empty() {
+        let status = if self.status.is_empty() || !self.session.accepts_input() {
             frame.status.clone()
         } else {
             self.status.clone()

@@ -41,6 +41,9 @@ pub(super) struct ServerFiles {
     pub(super) task: Option<Task<()>>,
     pub(super) page: usize,
     pub(super) sftp: Option<Arc<Mutex<sftp::Client>>>,
+    // 功能：单独管理文件连接恢复，保留目录、编辑草稿及等待队列；时间：2026-12-07；作者：lq。
+    sftp_watch: Option<Task<()>>,
+    sftp_notice: Option<SharedString>,
     pub(super) sftp_profile: Option<ConnectionProfile>,
     pub(super) draft_task: Option<Task<()>>,
     pub(super) draft_revision: Arc<AtomicU64>,
@@ -139,6 +142,8 @@ impl ServerWorkspace {
                 task: None,
                 page: 1,
                 sftp: client.map(|client| Arc::new(Mutex::new(client))),
+                sftp_watch: None,
+                sftp_notice: None,
                 sftp_profile: Some(profile.clone()),
                 draft_task: None,
                 draft_revision: Arc::new(AtomicU64::new(0)),
@@ -792,7 +797,7 @@ impl Render for ServerWorkspace {
             .when(
                 !self.files_visible
                     || self.services.page == 2
-                    || self.services.sftp.is_none()
+                    || (self.services.sftp.is_none() && self.services.sftp_notice.is_none())
                     || self.connection_notice.is_some(),
                 |v| {
                     v.child(
@@ -807,12 +812,15 @@ impl Render for ServerWorkspace {
                             } else {
                                 cx.theme().muted_foreground
                             })
-                            .child(
+                            .child({
+                                // 功能：文件区隐藏或停留编辑器时，连接恢复状态仍显示在工作区底栏；时间：2026-12-07；作者：lq。
+                                let status =
+                                    self.services.sftp_notice.as_ref().unwrap_or(&self.status);
                                 self.connection_notice
                                     .as_ref()
-                                    .map(|notice| format!("{notice} · {}", self.status))
-                                    .unwrap_or_else(|| self.status.to_string()),
-                            ),
+                                    .map(|notice| format!("{notice} · {status}"))
+                                    .unwrap_or_else(|| status.to_string())
+                            }),
                     )
                 },
             )

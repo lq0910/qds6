@@ -130,6 +130,21 @@ pub fn run_sidebar_files_smoke() {
         assert_eq!(view.read(cx).services.servers.len(), 1);
         view.read(cx).services.servers[0].clone()
     });
+    // 功能：确认在传输记录内部可直接关闭弹层，不影响文件区；时间：2026-12-07；作者：lq。
+    cx.update_window(handle, |_, window, cx| {
+        window.click("transfer-history", cx);
+        assert!(window.try_find("popup-menu").is_some());
+        window.within("popup-menu").click(0usize, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("popup-menu").is_none());
+        assert!(window.try_find("server-files-pane").is_some());
+    })
+    .unwrap();
+    println!("PASS close transfer history from within the menu");
     verify_explorer(
         &mut cx,
         handle,

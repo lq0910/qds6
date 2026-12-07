@@ -1,5 +1,6 @@
 //! 功能：Alacritty 状态机与 SSH PTY，有限回滚、异步输入和断线状态；时间：2026-11-10；作者：lq。
 
+use crate::ssh::{self, Reconnect, SshError, TunnelLease};
 use alacritty_terminal::{
     Term,
     event::{Event, EventListener},
@@ -24,17 +25,11 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, SyncSender},
+        mpsc::{self, Receiver, SyncSender},
     },
     thread,
     time::{Duration, Instant},
 };
-
-/// 功能：传给 SSH worker 的有界命令；时间：2026-11-10；作者：lq。
-enum Command {
-    Input(Vec<u8>),
-    Resize(u16, u16),
-}
 
 /// 功能：终端协议响应回队列，拒绝远程 OSC52 剪贴板访问；时间：2026-11-10；作者：lq。
 #[derive(Clone)]
@@ -235,6 +230,26 @@ impl Model {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    /// 功能：退出旧 Shell 的应用模式，把可见输出推进历史，再从空白屏幕启动新 Shell；时间：2026-12-07；作者：lq。
+    fn prepare_new_shell(&mut self) {
+        self.parser = Processor::new();
+        self.directory_parser = Parser::new();
+        self.directory = ReportedDirectory::default();
+        self.responses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.feed(
+            concat!(
+                "\x1b[?1049l\x1b[?2004l\x1b[?1l\x1b[?6l\x1b[?7h\x1b[?25h",
+                "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[4l\x1b[20l",
+                "\x1b[0m\x1b>\x1b[2J\x1b[r[QDS6: SSH reconnected]\r\n",
+            )
+            .as_bytes(),
+        );
+        self.set_status("已自动重连 · 新 Shell");
+    }
+
     /// 功能：切换主题重新映射现有网格，不清屏、不重连、不改服务端颜色；时间：2026-11-11；作者：lq。
     pub fn set_theme(&mut self, theme: TerminalTheme) {
         self.theme = theme;
@@ -404,12 +419,13 @@ fn color(value: Color, foreground: bool, palette: &TerminalPalette) -> u32 {
     }
 }
 
-/// 功能：终端会话句柄，销毁后停止 worker，不重放任何输入；时间：2026-11-10；作者：lq。
+/// 功能：终端句柄保留模型和尺寸，重连期间关闭输入；时间：2026-12-07；作者：lq。
 pub struct TerminalSession {
     pub model: Arc<Mutex<Model>>,
-    commands: SyncSender<Command>,
+    commands: SyncSender<Vec<u8>>,
+    accepting_input: Arc<Mutex<bool>>,
+    dimensions: Arc<Mutex<(u16, u16)>>,
     stop: Arc<AtomicBool>,
-    _tunnel: Option<Arc<crate::ssh::TunnelLease>>,
 }
 
 impl TerminalSession {
@@ -419,159 +435,74 @@ impl TerminalSession {
         let mut model = Model::new(100, 24);
         model.feed(text.as_bytes());
         model.status = "离线配色演示 · 无网络连接".into();
-        let model = Arc::new(Mutex::new(model));
-        let (commands, receiver) = mpsc::sync_channel(64);
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker_model = model.clone();
-        let worker_stop = stop.clone();
-        thread::spawn(move || {
-            while !worker_stop.load(Ordering::Relaxed) {
-                match receiver.recv_timeout(Duration::from_millis(20)) {
-                    Ok(Command::Resize(columns, rows)) => worker_model
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .resize(columns, rows),
-                    Ok(Command::Input(_)) => {}
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(_) => break,
-                }
-            }
-        });
+        let (commands, _) = mpsc::sync_channel(1);
         Self {
-            model,
+            model: Arc::new(Mutex::new(model)),
             commands,
-            stop,
-            _tunnel: None,
+            accepting_input: Arc::new(Mutex::new(false)),
+            dimensions: Arc::new(Mutex::new((100, 24))),
+            stop: Arc::new(AtomicBool::new(false)),
         }
     }
-    /// 功能：请求真正的 xterm PTY 和 shell，随后后台非阻塞读写；时间：2026-11-10；作者：lq。
+
+    /// 功能：保留独立终端调用入口，实际连接在后台创建；时间：2026-12-07；作者：lq。
     pub fn start(session: ssh2::Session, columns: u16, rows: u16) -> Result<Self, String> {
-        let mut channel = session.channel_session().map_err(|_| "无法创建 SSH 通道")?;
-        // 功能：请求服务端 UTF-8 locale；服务器可拒绝，界面不假定远端配置已更改；时间：2026-11-10；作者：lq。
-        let _ = channel.setenv("LANG", "C.UTF-8");
-        channel
-            .request_pty(
-                "xterm-256color",
-                None,
-                Some((u32::from(columns), u32::from(rows), 0, 0)),
-            )
-            .map_err(|_| "服务器拒绝 PTY")?;
-        channel
-            .handle_extended_data(ssh2::ExtendedData::Merge)
-            .map_err(|_| "无法合并终端输出")?;
-        channel.shell().map_err(|_| "服务器拒绝交互 Shell")?;
-        session.set_blocking(false);
-        let model = Arc::new(Mutex::new(Model::new(columns, rows)));
-        let worker_model = model.clone();
+        Self::start_with_reconnect(session, None, (columns, rows), None)
+    }
+
+    /// 功能：请求交互 Shell，后台检测断线并重新认证，沿用当前标签和终端模型；时间：2026-12-07；作者：lq。
+    pub fn start_with_reconnect(
+        session: ssh2::Session,
+        tunnel: Option<Arc<TunnelLease>>,
+        size: (u16, u16),
+        reconnect: Option<Reconnect>,
+    ) -> Result<Self, String> {
+        let channel = open_pty(&session, size).map_err(|error| error.to_string())?;
+        let model = Arc::new(Mutex::new(Model::new(size.0, size.1)));
         let stop = Arc::new(AtomicBool::new(false));
-        let worker_stop = stop.clone();
+        let dimensions = Arc::new(Mutex::new(size));
+        let accepting_input = Arc::new(Mutex::new(true));
         let (commands, receiver) = mpsc::sync_channel(128);
-        thread::spawn(move || {
-            let mut buffer = [0; 32768];
-            let mut pending = VecDeque::new();
-            let mut last_keepalive = Instant::now();
-            let mut outcome = "会话已结束";
-            // 功能：EAGAIN 的 resize 保留至下一轮重试，避免 UI 与远端尺寸失配；时间：2026-11-11；作者：lq。
-            let mut pending_resize = None;
-            while !worker_stop.load(Ordering::Relaxed) {
-                if pending.len() < 1024 * 1024 {
-                    for _ in 0..16 {
-                        match receiver.try_recv() {
-                            Ok(Command::Input(bytes)) => pending.extend(bytes),
-                            Ok(Command::Resize(columns, rows)) => {
-                                pending_resize = Some((columns, rows));
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                }
-                if let Some((columns, rows)) = pending_resize {
-                    match channel.request_pty_size(u32::from(columns), u32::from(rows), None, None)
-                    {
-                        Ok(()) => {
-                            worker_model
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .resize(columns, rows);
-                            pending_resize = None;
-                        }
-                        Err(error) if error.code() == ssh2::ErrorCode::Session(-37) => {}
-                        Err(_) => {
-                            worker_model
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .set_status("PTY 尺寸更新失败");
-                            pending_resize = None;
-                        }
-                    }
-                }
-                if !pending.is_empty() {
-                    match channel.write(pending.make_contiguous()) {
-                        Ok(n) => {
-                            pending.drain(..n);
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                        Err(_) => {
-                            outcome = "连接写入失败 · 请手动重连";
-                            break;
-                        }
-                    }
-                }
-                match channel.read(&mut buffer) {
-                    Ok(0) if channel.eof() => break,
-                    Ok(n) if n > 0 => {
-                        let mut model = worker_model.lock().unwrap_or_else(|e| e.into_inner());
-                        model.feed(&buffer[..n]);
-                        let mut replies = model.responses.lock().unwrap_or_else(|e| e.into_inner());
-                        pending.extend(replies.drain(..));
-                    }
-                    Ok(_) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(_) => {
-                        outcome = "连接读取失败 · 请手动重连";
-                        break;
-                    }
-                }
-                if last_keepalive.elapsed() > Duration::from_secs(20) {
-                    if session
-                        .keepalive_send()
-                        .is_err_and(|e| e.code() != ssh2::ErrorCode::Session(-37))
-                    {
-                        outcome = "保活失败 · 请手动重连";
-                        break;
-                    }
-                    last_keepalive = Instant::now();
-                }
-                thread::sleep(Duration::from_millis(8));
-            }
-            let _ = channel.close();
-            worker_model
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .set_status(outcome);
-        });
+        let worker = PtyWorker {
+            model: model.clone(),
+            stop: stop.clone(),
+            dimensions: dimensions.clone(),
+            accepting_input: accepting_input.clone(),
+            receiver,
+        };
+        thread::spawn(move || worker.run((session, tunnel, channel, size), reconnect));
         Ok(Self {
             model,
             commands,
+            accepting_input,
+            dimensions,
             stop,
-            _tunnel: None,
         })
     }
 
-    /// 功能：终端持有跳板隧道，关闭时独立释放，不影响其他资源；时间：2026-11-10；作者：lq。
-    pub fn with_tunnel(mut self, tunnel: Option<Arc<crate::ssh::TunnelLease>>) -> Self {
-        self._tunnel = tunnel;
-        self
-    }
-
-    /// 功能：单次输入限制 64 KiB 并在拥塞时反馈，禁止 UI 阻塞发送；时间：2026-11-10；作者：lq。
+    /// 功能：限制输入大小和队列，连接失效后丢弃旧输入；时间：2026-12-07；作者：lq。
     pub fn input(&self, bytes: Vec<u8>) -> Result<(), String> {
         if bytes.len() > 65536 {
             return Err("单次终端输入超过 64 KiB".into());
         }
+        let accepting = self
+            .accepting_input
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !*accepting {
+            return Err("终端当前不可输入".into());
+        }
         self.commands
-            .try_send(Command::Input(bytes))
-            .map_err(|_| "终端已断开或输入队列繁忙".into())
+            .try_send(bytes)
+            .map_err(|_| "终端输入队列繁忙".into())
+    }
+
+    /// 功能：让界面在重连期间优先展示 SSH 生命周期状态；时间：2026-12-07；作者：lq。
+    pub fn accepts_input(&self) -> bool {
+        *self
+            .accepting_input
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     /// 功能：粘贴尊重服务端 bracketed paste 模式并过滤注入结束标记；时间：2026-11-10；作者：lq。
@@ -591,11 +522,210 @@ impl TerminalSession {
         })
     }
 
-    /// 功能：异步传递 PTY resize；时间：2026-11-10；作者：lq。
+    /// 功能：记录最新尺寸，重连时也能同步到新 PTY；时间：2026-12-07；作者：lq。
     pub fn resize(&self, columns: u16, rows: u16) {
-        let _ = self
-            .commands
-            .try_send(Command::Resize(columns.clamp(20, 300), rows.clamp(5, 120)));
+        *self.dimensions.lock().unwrap_or_else(|e| e.into_inner()) =
+            (columns.clamp(20, 300), rows.clamp(5, 120));
+        self.model
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resize(columns, rows);
+    }
+}
+
+/// 功能：交互通道创建失败时保留网络错误分类，允许暂时性错误继续重连；时间：2026-12-07；作者：lq。
+fn open_pty(
+    session: &ssh2::Session,
+    (columns, rows): (u16, u16),
+) -> Result<ssh2::Channel, SshError> {
+    let mut channel = session
+        .channel_session()
+        .map_err(|e| ssh::connection_error(e, "无法创建 SSH 通道"))?;
+    let _ = channel.setenv("LANG", "C.UTF-8");
+    channel
+        .request_pty(
+            "xterm-256color",
+            None,
+            Some((u32::from(columns), u32::from(rows), 0, 0)),
+        )
+        .map_err(|e| ssh::connection_error(e, "无法建立远端 PTY"))?;
+    channel
+        .handle_extended_data(ssh2::ExtendedData::Merge)
+        .map_err(|e| ssh::connection_error(e, "无法合并终端输出"))?;
+    channel
+        .shell()
+        .map_err(|e| ssh::connection_error(e, "无法启动交互 Shell"))?;
+    session.set_blocking(false);
+    Ok(channel)
+}
+
+/// 功能：后台独占 PTY 与输入队列，每次重连使用新的 SSH 传输；时间：2026-12-07；作者：lq。
+struct PtyWorker {
+    model: Arc<Mutex<Model>>,
+    stop: Arc<AtomicBool>,
+    dimensions: Arc<Mutex<(u16, u16)>>,
+    accepting_input: Arc<Mutex<bool>>,
+    receiver: Receiver<Vec<u8>>,
+}
+
+/// 功能：一条 PTY 生命周期内持有 SSH 会话和跳板；时间：2026-12-07；作者：lq。
+type Pty = (
+    ssh2::Session,
+    Option<Arc<TunnelLease>>,
+    ssh2::Channel,
+    (u16, u16),
+);
+
+impl PtyWorker {
+    /// 功能：仅网络故障触发自动重连，Shell 主动退出时结束会话；时间：2026-12-07；作者：lq。
+    fn run(self, mut pty: Pty, reconnect: Option<Reconnect>) {
+        loop {
+            let (session, tunnel, mut channel, size) = pty;
+            let disconnected = self.pump(&session, &mut channel, size);
+            *self
+                .accepting_input
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = false;
+            while self.receiver.try_recv().is_ok() {}
+            drop((channel, session, tunnel));
+            if self.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            if !disconnected {
+                self.status("会话已结束");
+                return;
+            }
+            let Some(connect) = &reconnect else {
+                self.status("连接已断开");
+                return;
+            };
+            let mut attempt = 0;
+            pty = loop {
+                let delay = ssh::retry_delay(attempt);
+                self.status(&format!("连接已断开 · {} 秒后自动重连", delay.as_secs()));
+                // 功能：关闭标签会销毁发送端并唤醒退避，无需等到下一次重连；时间：2026-12-07；作者：lq。
+                if !matches!(
+                    self.receiver.recv_timeout(delay),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) || self.stop.load(Ordering::Relaxed)
+                {
+                    return;
+                }
+                self.status("正在自动重连…");
+                let size = *self.dimensions.lock().unwrap_or_else(|e| e.into_inner());
+                match connect().and_then(|(session, tunnel)| {
+                    let channel = open_pty(&session, size)?;
+                    Ok((session, tunnel, channel, size))
+                }) {
+                    Ok(pty) => break pty,
+                    Err(SshError::Network(_)) => attempt = attempt.saturating_add(1),
+                    Err(error) => {
+                        self.status(&format!("自动重连已停止 · {error}"));
+                        return;
+                    }
+                }
+            };
+            if self.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            self.model
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .prepare_new_shell();
+            *self
+                .accepting_input
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = true;
+        }
+    }
+
+    /// 功能：非阻塞处理 PTY，空闲时用需要服务端确认的 SSH 通道探测失效连接；时间：2026-12-07；作者：lq。
+    fn pump(
+        &self,
+        session: &ssh2::Session,
+        channel: &mut ssh2::Channel,
+        mut size: (u16, u16),
+    ) -> bool {
+        let mut buffer = [0; 32768];
+        let mut pending = VecDeque::new();
+        let mut last_response = Instant::now();
+        let mut rejected_size = None;
+        while !self.stop.load(Ordering::Relaxed) {
+            if pending.len() < 1024 * 1024 {
+                for _ in 0..16 {
+                    let Ok(bytes) = self.receiver.try_recv() else {
+                        break;
+                    };
+                    pending.extend(bytes);
+                }
+            }
+            let desired = *self.dimensions.lock().unwrap_or_else(|e| e.into_inner());
+            if desired != size && rejected_size != Some(desired) {
+                match channel.request_pty_size(
+                    u32::from(desired.0),
+                    u32::from(desired.1),
+                    None,
+                    None,
+                ) {
+                    Ok(()) => {
+                        size = desired;
+                        rejected_size = None;
+                    }
+                    Err(error) if error.code() == ssh2::ErrorCode::Session(-37) => {}
+                    Err(error) if ssh::connection_lost(&error) => return true,
+                    Err(_) => rejected_size = Some(desired),
+                }
+            }
+            if !pending.is_empty() {
+                match channel.write(pending.make_contiguous()) {
+                    Ok(n) => {
+                        pending.drain(..n);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => return !channel.eof(),
+                }
+            }
+            match channel.read(&mut buffer) {
+                Ok(0) if channel.eof() => return false,
+                Ok(n) if n > 0 => {
+                    last_response = Instant::now();
+                    let mut model = self.model.lock().unwrap_or_else(|e| e.into_inner());
+                    model.feed(&buffer[..n]);
+                    pending.extend(
+                        model
+                            .responses
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .drain(..),
+                    );
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => return true,
+            }
+            if last_response.elapsed() >= Duration::from_secs(20) {
+                session.set_timeout(4_000);
+                session.set_blocking(true);
+                let response = session.channel_session();
+                let disconnected = response.as_ref().is_err_and(ssh::connection_lost);
+                drop(response);
+                session.set_blocking(false);
+                if disconnected {
+                    return true;
+                }
+                last_response = Instant::now();
+            }
+            thread::sleep(Duration::from_millis(8));
+        }
+        false
+    }
+
+    /// 功能：通过模型代次通知终端连接状态变化；时间：2026-12-07；作者：lq。
+    fn status(&self, status: &str) {
+        self.model
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_status(status);
     }
 }
 
@@ -609,6 +739,19 @@ impl Drop for TerminalSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 功能：重连保留旧输出，同时清除旧 Shell 目录与粘贴模式；时间：2026-12-07；作者：lq。
+    #[test]
+    fn new_shell_preserves_scrollback_and_resets_session_modes() {
+        let mut model = Model::new(50, 6);
+        model.feed(b"old shell output\r\n\x1b]7;file://server/srv/old\x07\x1b[?2004h\x1b[?1049h");
+        model.prepare_new_shell();
+        model.feed(b"new shell output\r\n");
+        assert!(!model.frame().bracketed_paste);
+        assert_eq!(model.reported_directory(), None);
+        assert!(model.find_output("old shell output", true));
+        assert!(model.find_output("new shell output", false));
+    }
 
     /// 功能：验证超出屏幕的字面结果可循环定位，中文及正则字符保持原义；时间：2026-11-27；作者：lq。
     #[test]

@@ -210,6 +210,136 @@ impl FilesUi {
 }
 
 impl ServerWorkspace {
+    /// 功能：空闲探测独立 SFTP 通道，暂时断网时退避重连并刷新当前目录；时间：2026-12-07；作者：lq。
+    pub(crate) fn watch_sftp(
+        &mut self,
+        reconnect: qds6_services::ssh::Reconnect,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use qds6_services::ssh::{SshError, retry_delay};
+        use std::time::Duration;
+
+        if self.services.sftp.is_none() {
+            self.services.sftp_notice = Some("SFTP 连接中断 · 正在自动恢复".into());
+        }
+        self.services.sftp_watch = Some(cx.spawn_in(window, async move |this, cx| {
+            let mut attempt = 0;
+            loop {
+                let Ok(client) = this.update_in(cx, |this, _, _| this.services.sftp.clone()) else {
+                    break;
+                };
+                if let Some(client) = client {
+                    cx.background_executor().timer(Duration::from_secs(8)).await;
+                    let Ok(idle) = this.update_in(cx, |this, _, _| {
+                        !this.services.busy
+                            && this
+                                .services
+                                .sftp
+                                .as_ref()
+                                .is_some_and(|current| Arc::ptr_eq(current, &client))
+                    }) else {
+                        break;
+                    };
+                    if !idle {
+                        continue;
+                    }
+                    let probe = client.clone();
+                    let lost = cx
+                        .background_spawn(async move {
+                            probe
+                                .try_lock()
+                                .is_ok_and(|client| client.connection_lost())
+                        })
+                        .await;
+                    if lost {
+                        let updated = this.update_in(cx, |this, _, cx| {
+                            this.mark_sftp_disconnected(&client, cx);
+                        });
+                        // 功能：libssh2 析构会关闭通道，断线会话交给后台释放；时间：2026-12-07；作者：lq。
+                        cx.background_spawn(async move { drop(client) }).detach();
+                        if updated.is_err() {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                let delay = retry_delay(attempt);
+                if this
+                    .update_in(cx, |this, _, cx| {
+                        this.services.sftp_notice =
+                            Some(format!("SFTP 已断开 · {} 秒后自动重连", delay.as_secs()).into());
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                cx.background_executor().timer(delay).await;
+                let connect = reconnect.clone();
+                let result = cx
+                    .background_spawn(async move {
+                        let (session, tunnel) = connect()?;
+                        sftp::Client::open(session).map(|client| client.with_tunnel(tunnel))
+                    })
+                    .await;
+                let Ok(continue_watching) = this.update_in(cx, |this, window, cx| {
+                    match result {
+                        Ok(client) => {
+                            this.services.sftp = Some(Arc::new(Mutex::new(client)));
+                            this.services.sftp_notice = None;
+                            this.refresh_failed_tree_nodes(window, cx);
+                            if !this.error {
+                                this.status = "SFTP 已自动重连".into();
+                            }
+                            this.refresh_remote(window, cx);
+                            this.start_next_transfer(window, cx);
+                            attempt = 0;
+                        }
+                        Err(SshError::Network(_)) => attempt = attempt.saturating_add(1),
+                        Err(error) => {
+                            this.services.sftp_notice =
+                                Some(format!("SFTP 自动重连已停止 · {error}").into());
+                            cx.notify();
+                            return false;
+                        }
+                    }
+                    cx.notify();
+                    true
+                }) else {
+                    break;
+                };
+                if !continue_watching {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// 功能：暂停等待队列并使旧会话目录请求失效，保留本地和远程现有路径；时间：2026-12-07；作者：lq。
+    fn mark_sftp_disconnected(
+        &mut self,
+        source: &Arc<Mutex<sftp::Client>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.services.sftp_watch.is_none()
+            || !self
+                .services
+                .sftp
+                .as_ref()
+                .is_some_and(|client| Arc::ptr_eq(client, source))
+        {
+            return;
+        }
+        self.services.sftp = None;
+        self.services.sftp_notice = Some("SFTP 连接中断 · 等待自动重连".into());
+        self.services.files.remote.generation =
+            self.services.files.remote.generation.wrapping_add(1);
+        self.services.files.remote.loading.clear();
+        self.services.files.remote_tree.loading.clear();
+        cx.notify();
+    }
+
     /// 功能：打开当前会话目录并复用已有路径校验；时间：2026-11-27；作者：lq。
     pub(super) fn open_remote_directory(
         &mut self,
@@ -577,10 +707,10 @@ impl ServerWorkspace {
         if self.services.busy || self.services.files.active.is_some() {
             return;
         }
-        let Some(request) = self.services.files.queue.pop_front() else {
+        let Some(client) = self.services.sftp.clone() else {
             return;
         };
-        let Some(client) = self.services.sftp.clone() else {
+        let Some(request) = self.services.files.queue.pop_front() else {
             return;
         };
         self.services.busy = true;
@@ -614,20 +744,29 @@ impl ServerWorkspace {
         }));
         self.services.task = Some(cx.spawn_in(window, async move |this, cx| {
             let operation = request.clone();
-            let result = cx
+            let source = client.clone();
+            let (result, lost) = cx
                 .background_spawn(async move {
-                    let client = client.lock().map_err(|_| "SFTP 状态异常")?;
-                    if operation.side == FileSide::Local {
+                    let Ok(client) = client.lock() else {
+                        return (Err("SFTP 状态异常".into()), false);
+                    };
+                    let result = if operation.side == FileSide::Local {
                         client.upload_path(&operation.source, &operation.target, &progress)
                     } else {
                         client.download_path(&operation.source, &operation.target, &progress)
-                    }
+                    };
+                    // 功能：断线暂停排队项，已启动的写入保留失败记录和手动重试入口；时间：2026-12-07；作者：lq。
+                    let lost = result.is_err() && client.connection_lost();
+                    (result, lost)
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.services.busy = false;
                 this.services.files.active = None;
                 this.services.files.progress_task = None;
+                if lost {
+                    this.mark_sftp_disconnected(&source, cx);
+                }
                 let message = match result {
                     Ok(()) => format!(
                         "已完成 · {} → {}",
@@ -672,6 +811,8 @@ impl ServerWorkspace {
                 this.start_next_transfer(window, cx);
                 cx.notify();
             });
+            // 功能：传输失败触发重连时，避免在 UI 线程释放旧 SFTP 通道；时间：2026-12-07；作者：lq。
+            cx.background_spawn(async move { drop(source) }).detach();
         }));
     }
 
@@ -955,7 +1096,7 @@ impl ServerWorkspace {
 
     /// 功能：双侧文件管理器共享紧凑工具栏与底部传输状态；时间：2026-11-11；作者：lq。
     pub(super) fn files_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.services.sftp.is_none() {
+        if self.services.sftp.is_none() && self.services.sftp_notice.is_none() {
             return div()
                 .p_4()
                 .text_sm()
@@ -965,7 +1106,9 @@ impl ServerWorkspace {
         let files = &self.services.files;
         let completed = self.services.transfer.completed.load(Ordering::Relaxed);
         let total = self.services.transfer.total.load(Ordering::Relaxed);
-        let status = if let Some(active) = &files.active {
+        let status = if let Some(notice) = &self.services.sftp_notice {
+            format!("{notice} · 等待 {}", files.queue.len())
+        } else if let Some(active) = &files.active {
             format!(
                 "{} · {} / {} · 等待 {}",
                 active.label(),
@@ -1146,6 +1289,13 @@ impl ServerWorkspace {
                                 let failures = files.failed.clone();
                                 let view = cx.entity();
                                 move |mut menu, _, _| {
+                                    // 功能：显式关闭传输记录，沿用 Kit 菜单的鼠标和键盘关闭行为；时间：2026-12-07；作者：lq。
+                                    menu = menu
+                                        .item(
+                                            PopupMenuItem::new("关闭传输记录")
+                                                .icon(Icon::new(UiIcon::X)),
+                                        )
+                                        .separator();
                                     if queue.is_empty() && history.is_empty() {
                                         menu = menu.item(PopupMenuItem::label("暂无传输记录"));
                                     }

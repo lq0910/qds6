@@ -292,7 +292,9 @@ enum Connected {
         draft: Option<qds6_services::drafts::Draft>,
         error: Option<String>,
         // 功能：监控失败不影响终端和文件连接；时间：2026-11-11；作者：lq。
-        monitor: Result<qds6_services::server_status::Monitor, String>,
+        monitor: qds6_services::server_status::Monitor,
+        // 功能：仅可用或暂时断网的 SFTP 通道启动自动恢复；时间：2026-12-07；作者：lq。
+        sftp_reconnect: Option<ssh::Reconnect>,
     },
     Database(DatabaseSession, ConnectionProfile),
     Trust(ConnectionProfile, String, PathBuf),
@@ -605,16 +607,16 @@ impl Workbench {
                 };
                 let path = storage.map(Ok).unwrap_or_else(Self::store_path)?;
                 let known = path.with_file_name("known-hosts.json");
-                let tunnel = if let Some(jump) = tunnel_profile {
+                let tunnel = if let Some(jump) = &tunnel_profile {
                     let jump_secret = if let Some(reference) = &jump.credential {
                         CredentialStore::get(reference)?
                     } else {
                         Zeroizing::new(String::new())
                     };
-                    let session = match ssh::connect(&jump, Some(&jump_secret), &known) {
+                    let session = match ssh::connect(jump, Some(&jump_secret), &known) {
                         Ok(session) => session,
                         Err(SshError::UnknownHost { fingerprint }) => {
-                            return Ok(Connected::Trust(jump, fingerprint, known));
+                            return Ok(Connected::Trust(jump.clone(), fingerprint, known));
                         }
                         // 功能：连接错误区分目标主机与跳板的故障阶段；时间：2026-11-27；作者：lq。
                         Err(error) => return Err(format!("跳板 {} · {error}", jump.name)),
@@ -628,16 +630,8 @@ impl Workbench {
                 };
                 match profile.protocol {
                     Protocol::Ssh | Protocol::Sftp => {
-                        // 功能：终端和文件使用独立 SSH 传输，文件 IO 不阻塞终端读写；时间：2026-11-11；作者：lq。
-                        let connect = || {
-                            if let Some(tunnel) = &tunnel {
-                                ssh::tcp_connect("127.0.0.1", tunnel.port).and_then(|socket| {
-                                    ssh::connect_socket(&profile, Some(&secret), &known, socket)
-                                })
-                            } else {
-                                ssh::connect(&profile, Some(&secret), &known)
-                            }
-                        };
+                        let connect =
+                            || ssh::connect_via(&profile, &secret, &known, tunnel.as_deref());
                         let session = match connect() {
                             Ok(session) => session,
                             Err(SshError::UnknownHost { fingerprint }) => {
@@ -645,35 +639,67 @@ impl Workbench {
                             }
                             Err(error) => return Err(format!("目标 {} · {error}", profile.name)),
                         };
-                        let (terminal, client, mut error) = if profile.protocol == Protocol::Ssh {
-                            let terminal = TerminalSession::start(session, 100, 30)?
-                                .with_tunnel(tunnel.clone());
-                            match connect()
-                                .map_err(|e| e.to_string())
-                                .and_then(sftp::Client::new)
-                            {
-                                Ok(client) => (
-                                    Some(terminal),
-                                    Some(client.with_tunnel(tunnel.clone())),
-                                    None,
-                                ),
-                                Err(error) => (
-                                    Some(terminal),
-                                    None,
-                                    Some(format!("终端已连接，SFTP 不可用：{error}")),
-                                ),
-                            }
-                        } else {
-                            (
-                                None,
-                                Some(sftp::Client::new(session)?.with_tunnel(tunnel.clone())),
-                                None,
-                            )
+                        // 功能：自动重连重新校验 SSH 主机和跳板指纹，临时凭据只保留在会话的可清零内存中；时间：2026-12-07；作者：lq。
+                        let reconnect: ssh::Reconnect = {
+                            let profile = profile.clone();
+                            let secret = secret.clone();
+                            let known = known.clone();
+                            Arc::new(move || {
+                                let tunnel = if let Some(jump) = &tunnel_profile {
+                                    let jump_secret = jump
+                                        .credential
+                                        .as_ref()
+                                        .map(CredentialStore::get)
+                                        .transpose()
+                                        .map_err(SshError::Other)?
+                                        .unwrap_or_default();
+                                    let session = ssh::connect(jump, Some(&jump_secret), &known)?;
+                                    Some(Arc::new(
+                                        ssh::TunnelLease::start(
+                                            session,
+                                            profile.host.clone(),
+                                            profile.port,
+                                        )
+                                        .map_err(SshError::Other)?,
+                                    ))
+                                } else {
+                                    None
+                                };
+                                let session =
+                                    ssh::connect_via(&profile, &secret, &known, tunnel.as_deref())?;
+                                Ok((session, tunnel))
+                            })
                         };
-                        // 功能：采集使用独立认证连接，失败只展示状态错误；时间：2026-11-11；作者：lq。
-                        let monitor = connect().map_err(|e| e.to_string()).map(|session| {
-                            qds6_services::server_status::Monitor::start(session, tunnel.clone())
-                        });
+                        let (terminal, file_session) = if profile.protocol == Protocol::Ssh {
+                            (
+                                Some(TerminalSession::start_with_reconnect(
+                                    session,
+                                    tunnel.clone(),
+                                    (100, 30),
+                                    Some(reconnect.clone()),
+                                )?),
+                                connect(),
+                            )
+                        } else {
+                            (None, Ok(session))
+                        };
+                        let (client, sftp_reconnect, mut error) =
+                            match file_session.and_then(sftp::Client::open) {
+                                Ok(client) => (
+                                    Some(client.with_tunnel(tunnel.clone())),
+                                    Some(reconnect.clone()),
+                                    None,
+                                ),
+                                Err(SshError::Network(_)) => (None, Some(reconnect.clone()), None),
+                                Err(error) if terminal.is_some() => {
+                                    (None, None, Some(format!("SFTP 不可用：{error}")))
+                                }
+                                Err(error) => return Err(error.to_string()),
+                            };
+                        let monitor = qds6_services::server_status::Monitor::start(
+                            connect().map(|session| (session, tunnel.clone())),
+                            reconnect,
+                        );
                         let draft = match qds6_services::drafts::load(
                             &path.with_file_name("drafts"),
                             profile.id,
@@ -691,6 +717,7 @@ impl Workbench {
                             draft,
                             error,
                             monitor,
+                            sftp_reconnect,
                         })
                     }
 
@@ -707,6 +734,7 @@ impl Workbench {
                     draft,
                     error,
                     monitor,
+                    sftp_reconnect,
                 } => {
                     let connected_id = profile.id;
                     let bookmark = this.local_tools.pending_directory.take();
@@ -718,6 +746,9 @@ impl Workbench {
                     });
                     server.update(cx, |server, cx| {
                         server.attach_monitor(monitor, cx);
+                        if let Some(reconnect) = sftp_reconnect {
+                            server.watch_sftp(reconnect, window, cx);
+                        }
                         server.initialize(draft, error, window, cx);
                         if let Some(bookmark) =
                             bookmark.filter(|entry| entry.connection == connected_id)

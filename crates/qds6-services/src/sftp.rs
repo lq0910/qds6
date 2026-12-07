@@ -3,6 +3,7 @@
 // 功能：目录递归传输规划与清理；时间：2026-11-11；作者：lq。
 mod tree_transfer;
 
+use crate::ssh::{self, SshError};
 use qds6_core::TextLimits;
 use sha2::{Digest, Sha256};
 use ssh2::{FileStat, OpenFlags, OpenType, RenameFlags, Session, Sftp};
@@ -77,12 +78,31 @@ pub struct Client {
 impl Client {
     /// 功能：从已验证的 SSH 连接创建 SFTP 子系统；时间：2026-11-10；作者：lq。
     pub fn new(session: Session) -> Result<Self, String> {
-        let sftp = session.sftp().map_err(|_| "服务器不支持 SFTP 或启动失败")?;
+        Self::open(session).map_err(|error| error.to_string())
+    }
+
+    /// 功能：保留子系统初始化的网络错误分类，便于暂时断网后自动建立通道；时间：2026-12-07；作者：lq。
+    pub fn open(session: Session) -> Result<Self, SshError> {
+        let sftp = session
+            .sftp()
+            .map_err(|error| ssh::connection_error(error, "服务器不支持 SFTP 或启动失败"))?;
         Ok(Self {
             _session: session,
             sftp,
             _tunnel: None,
         })
+    }
+
+    /// 功能：空闲时等待 SFTP 实际响应，目录不存在或无权限也证明通道仍可用；时间：2026-12-07；作者：lq。
+    pub fn connection_lost(&self) -> bool {
+        let timeout = self._session.timeout();
+        self._session.set_timeout(4_000);
+        let lost = self
+            .sftp
+            .realpath(Path::new("."))
+            .is_err_and(|e| ssh::connection_lost(&e));
+        self._session.set_timeout(timeout);
+        lost
     }
 
     /// 功能：文件服务独立持有跳板隧道，不与终端生命周期绑定；时间：2026-11-10；作者：lq。
@@ -266,6 +286,11 @@ impl Client {
 
     /// 功能：在独立 SFTP v3 子通道协商并调用 OpenSSH posix-rename 扩展；无能力则明确失败；时间：2026-11-10；作者：lq。
     fn posix_replace(&self, source: &Path, target: &Path) -> Result<(), String> {
+        self.open_posix_rename()?.replace(source, target)
+    }
+
+    /// 功能：探测一次 OpenSSH 原子替换扩展，目录合并期间复用同一个子通道；时间：2026-12-07；作者：lq。
+    fn open_posix_rename(&self) -> Result<PosixRename, String> {
         // 功能：ssh2 0.9 未公开 libssh2 新增 posix_rename API；仅实现此标准扩展封包，不进入不安全 FFI；时间：2026-11-10；作者：lq。
         let mut channel = self
             ._session
@@ -291,26 +316,10 @@ impl Client {
         if !supported {
             return Err("服务器未提供 posix-rename 原子替换扩展，原文件未替换".into());
         }
-        let source = source.to_str().ok_or("源路径不是 UTF-8")?;
-        let target = target.to_str().ok_or("目标路径不是 UTF-8")?;
-        let mut request = vec![200, 0, 0, 0, 1];
-        for value in ["posix-rename@openssh.com", source, target] {
-            let bytes = value.as_bytes();
-            request.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-            request.extend_from_slice(bytes);
-        }
-        write_packet(&mut channel, &request)?;
-        let status = read_packet(&mut channel)?;
-        if status.len() < 9
-            || status[0] != 101
-            || status[1..5] != [0, 0, 0, 1]
-            || status[5..9] != [0, 0, 0, 0]
-        {
-            return Err("服务器拒绝原子替换，原文件未主动截断".into());
-        }
-        let _ = channel.send_eof();
-        let _ = channel.close();
-        Ok(())
+        Ok(PosixRename {
+            channel,
+            next_id: 1,
+        })
     }
 
     /// 功能：重命名但不覆盖已存在路径；时间：2026-11-10；作者：lq。
@@ -357,7 +366,7 @@ impl Client {
 
     /// 功能：先上传同目录临时文件，同名普通文件完成后原子覆盖；时间：2026-11-16；作者：lq。
     pub fn upload(&self, local: &Path, remote: &Path, progress: &Transfer) -> Result<(), String> {
-        self.upload_file(local, remote, progress, true)
+        self.upload_file(local, remote, progress, true, &mut None)
     }
 
     /// 功能：区分目标缺失与权限或网络错误，禁止把读取失败当作新文件；时间：2026-11-16；作者：lq。
@@ -388,22 +397,12 @@ impl Client {
         remote: &Path,
         progress: &Transfer,
         reset: bool,
+        rename: &mut Option<PosixRename>,
     ) -> Result<(), String> {
         progress.check()?;
-        if std::fs::symlink_metadata(local)
-            .map_err(|_| "无法读取本地源文件")?
-            .file_type()
-            .is_symlink()
-        {
-            return Err("不上传符号链接".into());
-        }
-        let mut input = std::fs::File::open(local).map_err(|_| "无法打开本地源文件")?;
-        let metadata = input.metadata().map_err(|_| "无法读取本地属性")?;
-        if !metadata.is_file() {
-            return Err("仅支持普通文件上传".into());
-        }
+        let (mut input, length) = upload_source(local)?;
         if reset {
-            progress.total.store(metadata.len(), Ordering::Relaxed);
+            progress.total.store(length, Ordering::Relaxed);
             progress.completed.store(0, Ordering::Relaxed);
         }
         // 功能：新文件按 0644 请求创建并由服务端 umask 收紧，覆盖时以 0600 暂存；时间：2026-11-26；作者：lq。
@@ -411,16 +410,8 @@ impl Client {
         let creation_mode = if replacing { 0o600 } else { 0o644 };
         let temporary = temporary_path(remote)?;
         let result = (|| {
-            let mut output = self
-                .sftp
-                .open_mode(
-                    &temporary,
-                    OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE,
-                    creation_mode,
-                    OpenType::File,
-                )
-                .map_err(|_| "无法创建远程临时文件")?;
-            copy(&mut input, &mut output, progress)?;
+            let mut output =
+                self.write_upload(&mut input, length, &temporary, creation_mode, progress)?;
             // 功能：提交前复核目标，避免并发创建或删除使新建与覆盖的权限策略互换；时间：2026-11-26；作者：lq。
             let target = self.upload_file_target(remote)?;
             if replacing != target.is_some() {
@@ -445,7 +436,11 @@ impl Client {
             output.close().map_err(|_| "远程关闭失败")?;
             progress.check()?;
             if target.is_some() {
-                self.posix_replace(&temporary, remote)
+                let channel = match rename {
+                    Some(channel) => channel,
+                    None => rename.insert(self.open_posix_rename()?),
+                };
+                channel.replace(&temporary, remote)
             } else {
                 self.sftp
                     .rename(&temporary, remote, Some(RenameFlags::empty()))
@@ -456,6 +451,48 @@ impl Client {
             let _ = self.sftp.unlink(&temporary);
         }
         result
+    }
+
+    /// 功能：将最多 1 MiB 交给 libssh2 管线，由服务端 ACK 推进字节进度；时间：2026-12-07；作者：lq。
+    fn write_upload(
+        &self,
+        input: &mut std::fs::File,
+        length: u64,
+        path: &Path,
+        mode: i32,
+        progress: &Transfer,
+    ) -> Result<ssh2::File, String> {
+        let mut output = self
+            .sftp
+            .open_mode(
+                path,
+                OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE,
+                mode,
+                OpenType::File,
+            )
+            .map_err(|_| "无法创建远程暂存文件")?;
+        let mut buffer = vec![0; length.clamp(1, 1024 * 1024) as usize];
+        loop {
+            progress.check()?;
+            let n = input.read(&mut buffer).map_err(|_| "传输读取失败")?;
+            if n == 0 {
+                return Ok(output);
+            }
+            let mut remaining = &buffer[..n];
+            while !remaining.is_empty() {
+                progress.check()?;
+                let written = output
+                    .write(remaining)
+                    .map_err(|_| "传输写入失败（连接、空间或权限异常）")?;
+                if written == 0 {
+                    return Err("远程写入未确认数据".into());
+                }
+                remaining = &remaining[written..];
+                progress
+                    .completed
+                    .fetch_add(written as u64, Ordering::Relaxed);
+            }
+        }
     }
 
     /// 功能：下载到 0600 临时文件，成功后无覆盖发布；取消清理部分文件；时间：2026-11-10；作者：lq。
@@ -505,6 +542,55 @@ impl Client {
     }
 }
 
+/// 功能：复用已协商的原子重命名通道，按请求编号核对服务端响应；时间：2026-12-07；作者：lq。
+struct PosixRename {
+    channel: ssh2::Channel,
+    next_id: u32,
+}
+
+impl PosixRename {
+    /// 功能：服务端确认成功后才记录已覆盖文件；时间：2026-12-07；作者：lq。
+    fn replace(&mut self, source: &Path, target: &Path) -> Result<(), String> {
+        let source = source.to_str().ok_or("源路径不是 UTF-8")?;
+        let target = target.to_str().ok_or("目标路径不是 UTF-8")?;
+        let id = self.next_id.to_be_bytes();
+        self.next_id += 1;
+        let mut request = vec![200];
+        request.extend_from_slice(&id);
+        for value in ["posix-rename@openssh.com", source, target] {
+            let bytes = value.as_bytes();
+            request.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+            request.extend_from_slice(bytes);
+        }
+        write_packet(&mut self.channel, &request)?;
+        let status = read_packet(&mut self.channel)?;
+        if status.len() < 9
+            || status[0] != 101
+            || status[1..5] != id
+            || status[5..9] != [0, 0, 0, 0]
+        {
+            return Err("服务器拒绝原子替换，原文件未主动截断".into());
+        }
+        Ok(())
+    }
+}
+/// 功能：检查源文件类型并读取大小，供上传进度和分块使用；时间：2026-12-07；作者：lq。
+fn upload_source(path: &Path) -> Result<(std::fs::File, u64), String> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| "无法读取本地源文件")?;
+    if metadata.file_type().is_symlink() {
+        return Err("不上传符号链接".into());
+    }
+    if !metadata.is_file() {
+        return Err("仅支持普通文件上传".into());
+    }
+    let input = std::fs::File::open(path).map_err(|_| "无法打开本地源文件")?;
+    let metadata = input.metadata().map_err(|_| "无法读取本地属性")?;
+    if !metadata.is_file() {
+        return Err("仅支持普通文件上传".into());
+    }
+    Ok((input, metadata.len()))
+}
+
 /// 功能：临时文件始终位于目标目录，不接受归档路径；时间：2026-11-10；作者：lq。
 fn temporary_path(target: &Path) -> Result<PathBuf, String> {
     let parent = target.parent().ok_or("目标缺少父目录")?;
@@ -550,7 +636,7 @@ fn read_string<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8], String> {
     Ok(value)
 }
 
-/// 功能：64 KiB 流式传输，取消和写入失败不报告成功；时间：2026-11-10；作者：lq。
+/// 功能：64 KiB 流式下载，取消和写入失败不报告成功；时间：2026-11-10；作者：lq。
 fn copy(input: &mut impl Read, output: &mut impl Write, progress: &Transfer) -> Result<(), String> {
     let mut buffer = [0; 65536];
     loop {

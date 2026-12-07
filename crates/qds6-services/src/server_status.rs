@@ -1,6 +1,6 @@
 //! 功能：独立 SSH 后台采集 Linux 基本状态，有限快照、不申请提权或安装软件；时间：2026-11-11；作者：lq。
 
-use crate::ssh::TunnelLease;
+use crate::ssh::{self, Reconnect, SshError, TunnelLease};
 use ssh2::Session;
 use std::{
     collections::BTreeMap,
@@ -64,6 +64,8 @@ pub struct State {
     pub error: Option<String>,
     pub revision: u64,
     pub sampled_at: Option<Instant>,
+    // 功能：采集暂时离线时保留快照并区分退避和永久停止；时间：2026-12-07；作者：lq。
+    pub reconnecting: bool,
 }
 
 /// 功能：生命周期随服务器标签，释放发送端立即唤醒并停止后台轮询；时间：2026-11-11；作者：lq。
@@ -73,38 +75,59 @@ pub struct Monitor {
 }
 
 impl Monitor {
-    /// 功能：独占第三条 SSH 传输，超时四秒，每三秒采样，隧道随采集连接保活；时间：2026-11-11；作者：lq。
-    pub fn start(session: Session, tunnel: Option<Arc<TunnelLease>>) -> Self {
-        session.set_timeout(4_000);
+    /// 功能：独占 SSH 采集连接，断线时退避重连，保留最后一次快照；时间：2026-12-07；作者：lq。
+    pub fn start(
+        mut connection: Result<(Session, Option<Arc<TunnelLease>>), SshError>,
+        reconnect: Reconnect,
+    ) -> Self {
         let state = Arc::new(Mutex::new(State::default()));
         let worker_state = state.clone();
         let (stop, stopped) = mpsc::channel();
         thread::spawn(move || {
-            let _tunnel = tunnel;
+            let mut attempt = 0;
             let mut previous = None;
             loop {
-                let result = collect(&session, previous.as_ref());
-                let failed = result.is_err();
-                if let Ok(mut state) = worker_state.lock() {
-                    state.revision += 1;
-                    match result {
+                if let Ok((session, _tunnel)) = &connection {
+                    session.set_timeout(4_000);
+                    match collect(session, previous.as_ref()) {
                         Ok(sample) => {
+                            attempt = 0;
                             previous = Some(sample.clone());
-                            state.snapshot = Some(sample);
-                            state.sampled_at = Some(Instant::now());
-                            state.error = None;
+                            if let Ok(mut state) = worker_state.lock() {
+                                state.revision += 1;
+                                state.snapshot = Some(sample);
+                                state.sampled_at = Some(Instant::now());
+                                state.error = None;
+                                state.reconnecting = false;
+                            }
+                            if stopped.recv_timeout(Duration::from_secs(3))
+                                != Err(mpsc::RecvTimeoutError::Timeout)
+                            {
+                                break;
+                            }
+                            continue;
                         }
-                        Err(error) => state.error = Some(error),
+                        Err(error) => connection = Err(error),
                     }
                 }
-                // 功能：断线、拒绝 exec 或不支持 /proc 时停止请求，避免持续干扰服务器；时间：2026-11-11；作者：lq。
-                if failed
-                    || stopped
-                        .recv_timeout(Duration::from_secs(3))
-                        .is_err_and(|e| e == mpsc::RecvTimeoutError::Disconnected)
-                {
+                previous = None;
+                let Err(error) = &connection else { break };
+                let retry = matches!(error, SshError::Network(_));
+                let delay = ssh::retry_delay(attempt);
+                if let Ok(mut state) = worker_state.lock() {
+                    state.revision += 1;
+                    state.reconnecting = retry;
+                    state.error = Some(if retry {
+                        format!("{error} · {} 秒后自动重连", delay.as_secs())
+                    } else {
+                        error.to_string()
+                    });
+                }
+                if !retry || stopped.recv_timeout(delay) != Err(mpsc::RecvTimeoutError::Timeout) {
                     break;
                 }
+                connection = reconnect();
+                attempt = attempt.saturating_add(1);
             }
         });
         Self { state, _stop: stop }
@@ -117,33 +140,38 @@ impl Monitor {
 }
 
 /// 功能：有界读取独立 exec 通道，完整结束标志与退出码都通过才发布新值；时间：2026-11-11；作者：lq。
-fn collect(session: &Session, previous: Option<&Snapshot>) -> Result<Snapshot, String> {
+fn collect(session: &Session, previous: Option<&Snapshot>) -> Result<Snapshot, SshError> {
     let mut channel = session
         .channel_session()
-        .map_err(|_| "状态采集通道不可用，请重新连接")?;
+        .map_err(|e| ssh::connection_error(e, "状态采集通道不可用"))?;
     channel
         .exec(SAMPLE_COMMAND)
-        .map_err(|_| "服务器拒绝状态采集命令")?;
+        .map_err(|e| ssh::connection_error(e, "无法执行状态采集命令"))?;
     let mut bytes = Vec::new();
     channel
         .by_ref()
         .take(128 * 1024 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| "状态采集超时或连接已断开")?;
+        .map_err(|_| SshError::Network("状态采集连接已中断".into()))?;
     if bytes.len() > 128 * 1024 {
-        return Err("状态采集结果超过限制".into());
+        return Err(SshError::Other("状态采集结果超过限制".into()));
     }
-    channel.wait_close().map_err(|_| "状态采集连接已断开")?;
-    let output = std::str::from_utf8(&bytes).map_err(|_| "状态采集返回了无效文本")?;
+    channel
+        .wait_close()
+        .map_err(|e| ssh::connection_error(e, "状态采集连接已断开"))?;
+    let output = std::str::from_utf8(&bytes)
+        .map_err(|_| SshError::Other("状态采集返回了无效文本".into()))?;
     if channel.exit_status().unwrap_or(-1) != 0 || !output.lines().any(|s| s == "QDS6_END") {
-        return Err(if output.contains("QDS6_UNSUPPORTED") {
-            "当前服务器暂不支持状态采集（需 Linux /proc）"
-        } else {
-            "无法读取服务器状态（需允许只读 shell 命令）"
-        }
-        .into());
+        return Err(SshError::Other(
+            if output.contains("QDS6_UNSUPPORTED") {
+                "当前服务器暂不支持状态采集（需 Linux /proc）"
+            } else {
+                "无法读取服务器状态（需允许只读 shell 命令）"
+            }
+            .into(),
+        ));
     }
-    parse(output, previous)
+    parse(output, previous).map_err(SshError::Other)
 }
 
 /// 功能：严格验证关键数值，兼容无 swap、旧内核 MemAvailable 和接口重置；时间：2026-11-11；作者：lq。
