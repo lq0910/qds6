@@ -103,6 +103,7 @@ pub fn run_layout_smoke() {
         gpui_kit::platform::current_headless_renderer,
     );
     cx.update(gpui_kit::init);
+    cx.update(crate::terminal_view::bind_keys);
     let (handle, view) = cx.update(|cx| {
         gpui_kit::open_window(
             WindowOptions {
@@ -732,11 +733,13 @@ pub fn run_layout_smoke() {
     }
     println!("PASS tab overflow: active server revealed after open and resize");
     // 功能：使用真实 VT 网格及原生终端画布验收四套配色，不连接远端；时间：2026-11-11；作者：lq。
-    let terminal = cx.update_window(handle, |_, window, cx| {
+    let (terminal, terminal_input) = cx.update_window(handle, |_, window, cx| {
         window.resize(size(px(1440.), px(900.)));
         window.bounds_changed(cx);
         let sample = "QDS6 · 终端配色演示 / Theme preview\r\n\r\n\x1b[32mlq@qds6\x1b[0m \x1b[34m~/workspace\x1b[0m $ cargo build\r\n   \x1b[32mCompiling\x1b[0m qds6 v0.1.0\r\n    \x1b[32mFinished\x1b[0m dev profile in 0.42s\r\n\r\n\x1b[34msrc/\x1b[0m  \x1b[36mdocs/\x1b[0m  Cargo.toml  README.md\r\n\x1b[33mwarning\x1b[0m: 示例警告信息\r\n\x1b[31merror\x1b[0m: 示例错误信息\r\n\x1b[35mANSI accents\x1b[0m · \x1b[38;2;34;153;204mTrue color #2299CC\x1b[0m\r\n\r\n\x1b[32mlq@qds6\x1b[0m $ ";
-        let terminal = cx.new(|cx| crate::terminal_view::TerminalView::new(TerminalSession::theme_fixture(sample), window, cx));
+        // 功能：配色和原生按键共用离线终端，按键验收读取输入队列；时间：2026-12-10；作者：lq。
+        let (session, input) = TerminalSession::input_fixture(sample);
+        let terminal = cx.new(|cx| crate::terminal_view::TerminalView::new(session, window, cx));
         let mut profile = ConnectionProfile::new(Protocol::Ssh);
         profile.name = "终端配色 · 离线演示".into();
         profile.host = "offline-preview".into();
@@ -748,7 +751,7 @@ pub fn run_layout_smoke() {
             state.activate_workspace(WorkspaceTarget::Server(0), cx);
         });
         terminal.update(cx, |terminal, cx| terminal.set_font_size(19, cx));
-        terminal
+        (terminal, input)
     }).unwrap();
     let before = cx.update(|cx| terminal.read(cx).screen_text());
     for theme in qds6_core::TerminalTheme::ALL {
@@ -782,7 +785,7 @@ pub fn run_layout_smoke() {
         "PASS terminal themes: four native previews, existing output and temporary font size retained, persisted selection"
     );
     // 功能：复用离线演示终端验收真实鼠标选区及复制；时间：2026-11-16；作者：lq。
-    crate::terminal_view::smoke::verify(&mut cx, handle, &terminal);
+    crate::terminal_view::smoke::verify(&mut cx, handle, &terminal, terminal_input);
     // 功能：重建工作台验证启动读取真实保存的偏好，而非仅检查数据库内容；时间：2026-11-11；作者：lq。
     let expected = cx.update(|cx| view.read(cx).settings.preferences.clone());
     let reloaded = cx

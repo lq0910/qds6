@@ -20,6 +20,11 @@ use std::{ops::Range, time::Duration};
 #[cfg(feature = "ui-tests")]
 pub(crate) mod smoke;
 
+/// 功能：终端焦点内 Tab 交给 SSH 输入处理，跳过 Kit 的窗口焦点遍历；时间：2026-12-10；作者：lq。
+pub(crate) fn bind_keys(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new("tab", NoAction {}, Some("Terminal"))]);
+}
+
 /// 功能：单终端视图与原生输入焦点独立管理；时间：2026-11-10；作者：lq。
 pub struct TerminalView {
     session: TerminalSession,

@@ -26,6 +26,10 @@ anyhow = "1"
 lsp-types = "0.97"
 ropey = "=2.0.0-beta.1"
 
+# 功能：原生下载目录选择器支持指定系统下载目录作为起点；时间：2026-12-10；作者：lq。
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+rfd = { version = "0.17.2", default-features = false }
+
 # 功能：仅显式验收时启用 GPUI 测试支持，不进入常规构建；时间：2026-11-10；作者：lq。
 [features]
 ui-tests = ["gpui-kit/test-support", "qds6-services/test-support"]

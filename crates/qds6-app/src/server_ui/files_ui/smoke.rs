@@ -4,7 +4,11 @@ use super::*;
 // 功能：原生鼠标拖动事件转换，避免与组件输入事件同名；时间：2026-11-12；作者：lq。
 use crate::workspace_ui::WorkspaceTarget;
 use gpui_kit::InputEvent as _;
-use gpui_kit::{component::scroll::ScrollbarHandle, test::TestWindowExt};
+// 功能：右键下载回归按菜单项的无障碍标签定位；时间：2026-12-10；作者：lq。
+use gpui_kit::{
+    component::scroll::ScrollbarHandle,
+    test::{TestQueryExt, TestWindowExt},
+};
 use qds6_services::ssh::{self, SshError};
 use std::time::Instant;
 
@@ -776,7 +780,7 @@ fn verify_explorer(
         assert_eq!(std::fs::read_to_string(download.join(name)).unwrap(), text);
     }
     assert!(download.join("folder/empty").is_dir());
-    // 功能：隐藏本地后远程占满区域，下载仍使用原本地目录，重新展开保留选择；时间：2026-11-12；作者：lq。
+    // 功能：隐藏本地后远程占满区域，重新展开保留浏览目录和选择；时间：2026-12-10；作者：lq。
     cx.update_window(handle, |_, window, cx| {
         let local_row = server.read(cx).file_row(false, &download.join("a.txt"), cx);
         window.click(local_row, cx);
@@ -798,9 +802,12 @@ fn verify_explorer(
         .save("output/sidebar-files/remote-only.png")
         .unwrap();
     verify_remote_tree_navigation(cx, handle, view, server, &uploaded);
-    // 功能：本地隐藏时通过下载按钮完成真实写入，核对目标仍为原目录；时间：2026-11-12；作者：lq。
+    verify_remote_file_edits(cx, handle, view, server, client, &uploaded);
+    // 功能：本地隐藏时验证取消不发起传输，右键下载写入选定目录；时间：2026-12-10；作者：lq。
     let extra = uploaded.join("remote-only.txt");
     let seed = root.join("remote-only-seed.txt");
+    let picked_download = root.join("picked-downloads");
+    std::fs::create_dir(&picked_download).unwrap();
     std::fs::write(&seed, "remote-only download").unwrap();
     client
         .upload(&seed, &extra, &sftp::Transfer::default())
@@ -816,13 +823,36 @@ fn verify_explorer(
     })
     .unwrap();
     settle(cx, handle, view);
-    cx.update_window(handle, |_, window, cx| window.click("download", cx))
-        .unwrap();
+    let transfer_count = cx.update(|cx| server.read(cx).services.files.history.len());
+    cx.update_window(handle, |_, window, cx| {
+        server.update(cx, |state, _| state.simulate_download_directory(None));
+        window.click("download", cx);
+    })
+    .unwrap();
     settle(cx, handle, view);
     assert_eq!(
-        std::fs::read_to_string(download.join("remote-only.txt")).unwrap(),
+        cx.update(|cx| server.read(cx).services.files.history.len()),
+        transfer_count,
+    );
+    cx.update_window(handle, |_, window, cx| {
+        let row = server.read(cx).file_row(true, &extra, cx);
+        window.right_click(row, cx);
+    })
+    .unwrap();
+    settle(cx, handle, view);
+    cx.update_window(handle, |_, window, cx| {
+        server.update(cx, |state, _| {
+            state.simulate_download_directory(Some(picked_download.clone()));
+        });
+        click_file_menu_label(window, "下载到本地…", cx);
+    })
+    .unwrap();
+    settle(cx, handle, view);
+    assert_eq!(
+        std::fs::read_to_string(picked_download.join("remote-only.txt")).unwrap(),
         "remote-only download"
     );
+    assert!(!download.join("remote-only.txt").exists());
     cx.update_window(handle, |_, window, cx| {
         window.click("toggle-local-files", cx)
     })
@@ -851,6 +881,98 @@ fn verify_explorer(
     println!(
         "PASS explorer: enter/parent, dual lists, cmd/shift selection, keyboard/reveal select-all, batch drag upload/download, nested and empty folders, remote attributes"
     );
+}
+
+/// 功能：按菜单的无障碍名称发送原生点击；时间：2026-12-10；作者：lq。
+fn click_file_menu_label(window: &mut Window, label: &str, cx: &mut App) {
+    let position = window.find_by_label(label).bounds().center();
+    window.dispatch_event(
+        MouseDownEvent {
+            position,
+            button: MouseButton::Left,
+            click_count: 1,
+            ..Default::default()
+        }
+        .to_platform_input(),
+        cx,
+    );
+    window.render_frame(cx);
+    window.dispatch_event(
+        MouseUpEvent {
+            position,
+            button: MouseButton::Left,
+            click_count: 1,
+            ..Default::default()
+        }
+        .to_platform_input(),
+        cx,
+    );
+}
+
+/// 功能：真实 SFTP 上从空列表新建文件和目录，侧重后缀、预选原名、回车提交和刷新；时间：2026-12-10；作者：lq。
+fn verify_remote_file_edits(
+    cx: &mut HeadlessAppContext,
+    handle: AnyWindowHandle,
+    view: &Entity<Workbench>,
+    server: &Entity<ServerWorkspace>,
+    client: &sftp::Client,
+    parent: &Path,
+) {
+    let directory = parent.join("file-menu-edits");
+    client.mkdir(&directory).unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        server.update(cx, |server, cx| {
+            server.navigate_directory(FileSide::Remote, directory.clone(), window, cx);
+        });
+    })
+    .unwrap();
+    settle(cx, handle, view);
+
+    for (label, name) in [("新建文件…", "说明 v1.txt"), ("新建目录…", "样例目录")]
+    {
+        cx.update_window(handle, |_, window, cx| {
+            window.right_click("file-list-area-remote", cx);
+            click_file_menu_label(window, label, cx);
+        })
+        .unwrap();
+        settle(cx, handle, view);
+        cx.update_window(handle, |_, window, cx| {
+            window.input(name, cx);
+            window.click("submit-remote-file-edit", cx);
+        })
+        .unwrap();
+        settle(cx, handle, view);
+    }
+    let original = directory.join("说明 v1.txt");
+    assert_eq!(client.open_document(&original).unwrap().text, "");
+    assert!(client.list(&directory.join("样例目录")).unwrap().is_empty());
+    cx.update_window(handle, |_, window, cx| {
+        window.right_click(server.read(cx).file_row(true, &original, cx), cx);
+        click_file_menu_label(window, "重命名…", cx);
+    })
+    .unwrap();
+    settle(cx, handle, view);
+    cx.update_window(handle, |_, window, cx| {
+        window.input("说明 v2.md", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    settle(cx, handle, view);
+    let renamed = directory.join("说明 v2.md");
+    assert!(client.open_document(&original).is_err());
+    assert_eq!(client.open_document(&renamed).unwrap().text, "");
+    cx.update_window(handle, |_, window, cx| {
+        let row = server.read(cx).file_row(true, &renamed, cx);
+        assert!(window.find(row).visible());
+        server.update(cx, |server, cx| {
+            server.navigate_directory(FileSide::Remote, parent.to_owned(), window, cx);
+        });
+    })
+    .unwrap();
+    settle(cx, handle, view);
+    client.remove(&renamed).unwrap();
+    client.remove(&directory.join("样例目录")).unwrap();
+    client.remove(&directory).unwrap();
 }
 
 /// 功能：原生点击远程树验证展开不导航、单击导航、地址栏定位和模式恢复；时间：2026-11-12；作者：lq。

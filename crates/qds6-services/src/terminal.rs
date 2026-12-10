@@ -445,6 +445,16 @@ impl TerminalSession {
         }
     }
 
+    /// 功能：离线验收读取 SSH 终端输入队列收到的字节；时间：2026-12-10；作者：lq。
+    #[cfg(feature = "test-support")]
+    pub fn input_fixture(text: &str) -> (Self, Receiver<Vec<u8>>) {
+        let mut session = Self::theme_fixture(text);
+        let (commands, receiver) = mpsc::sync_channel(128);
+        session.commands = commands;
+        session.accepting_input = Arc::new(Mutex::new(true));
+        (session, receiver)
+    }
+
     /// 功能：保留独立终端调用入口，实际连接在后台创建；时间：2026-12-07；作者：lq。
     pub fn start(session: ssh2::Session, columns: u16, rows: u16) -> Result<Self, String> {
         Self::start_with_reconnect(session, None, (columns, rows), None)

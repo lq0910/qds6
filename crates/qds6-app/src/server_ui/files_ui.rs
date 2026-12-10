@@ -3,6 +3,8 @@
 use super::*;
 // 功能：双列表目录导航与详情展示；时间：2026-11-12；作者：lq。
 mod explorer;
+// 功能：远程右键菜单的创建、重命名与权限弹窗；时间：2026-12-10；作者：lq。
+mod operations;
 // 功能：隐藏本地时切换远程目录树与详情布局；时间：2026-11-12；作者：lq。
 mod remote_tree;
 use explorer::{local_owner, local_permissions};
@@ -170,7 +172,7 @@ impl TransferRequest {
 pub(super) struct FilesUi {
     pub(super) local: FileBrowser,
     pub(super) remote: FileBrowser,
-    // 功能：隐藏本地仅改变布局，保留下载目标、选择和传输队列；时间：2026-11-12；作者：lq。
+    // 功能：隐藏本地仅改变布局，保留浏览目录、选择和传输队列；时间：2026-12-10；作者：lq。
     show_local: bool,
     // 功能：远程树独立保留展开状态及目录缓存；时间：2026-11-12；作者：lq。
     remote_tree: remote_tree::RemoteDirectoryTree,
@@ -179,6 +181,11 @@ pub(super) struct FilesUi {
     history: VecDeque<String>,
     // 功能：失败任务保留源与目标，可从传输记录中单独重试；时间：2026-11-27；作者：lq。
     failed: VecDeque<TransferRequest>,
+    // 功能：等待用户选择下载目录期间防止重复弹窗；时间：2026-12-10；作者：lq。
+    download_picker_open: bool,
+    // 功能：原生界面回归可模拟目录选择或取消；时间：2026-12-10；作者：lq。
+    #[cfg(feature = "ui-tests")]
+    download_picker_response: Option<Option<PathBuf>>,
     progress_task: Option<Task<()>>,
     subscriptions: Vec<Subscription>,
 }
@@ -186,6 +193,7 @@ impl FilesUi {
     /// 功能：关闭保护覆盖目录读取和传输队列；时间：2026-11-11；作者：lq。
     pub(super) fn pending(&self) -> bool {
         self.active.is_some()
+            || self.download_picker_open
             || !self.queue.is_empty()
             || !self.local.loading.is_empty()
             || !self.remote.loading.is_empty()
@@ -397,6 +405,9 @@ impl ServerWorkspace {
             active: None,
             history: VecDeque::new(),
             failed: VecDeque::new(),
+            download_picker_open: false,
+            #[cfg(feature = "ui-tests")]
+            download_picker_response: None,
             progress_task: None,
             subscriptions: Vec::new(),
         }
@@ -594,20 +605,94 @@ impl ServerWorkspace {
         self.refresh_browser(FileSide::Local, window, cx);
     }
 
-    /// 功能：当前层级选中项目批量传向对侧当前目录；时间：2026-11-11；作者：lq。
+    /// 功能：上传使用远程当前目录，下载先选择本地目录；时间：2026-12-10；作者：lq。
     fn transfer_selected(&mut self, side: FileSide, window: &mut Window, cx: &mut Context<Self>) {
         let entries = self
             .services
             .files
             .browser(side)
             .selected_entries(self.services.show_hidden);
-        let target_side = if side == FileSide::Local {
-            FileSide::Remote
+        if side == FileSide::Local {
+            let destination = self.services.files.remote.destination();
+            self.enqueue_batch(side, entries, destination, window, cx);
         } else {
-            FileSide::Local
+            self.choose_download_directory(entries, window, cx);
+        }
+    }
+
+    /// 功能：从系统下载目录打开选择器，将确认的目录用于本次全部下载项；时间：2026-12-10；作者：lq。
+    fn choose_download_directory(
+        &mut self,
+        entries: Vec<sftp::Entry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if entries.is_empty() || self.services.files.download_picker_open {
+            return;
+        }
+        if self.services.sftp.is_none() {
+            self.status = "SFTP 未连接".into();
+            self.error = true;
+            cx.notify();
+            return;
+        }
+
+        self.services.files.download_picker_open = true;
+        #[cfg(feature = "ui-tests")]
+        let simulated = self.services.files.download_picker_response.take();
+
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let picker = rfd::AsyncFileDialog::new()
+            .set_parent(window)
+            .set_title("选择下载目录");
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择下载目录".into()),
+        });
+        let choose_directory = async move {
+            #[cfg(feature = "ui-tests")]
+            if let Some(directory) = simulated {
+                return directory;
+            }
+
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            {
+                let directory = directories::UserDirs::new()
+                    .map(|dirs| dirs.download_dir().unwrap_or(dirs.home_dir()).to_path_buf())
+                    .unwrap_or_else(std::env::temp_dir);
+                picker
+                    .set_directory(directory)
+                    .pick_folder()
+                    .await
+                    .map(|folder| folder.path().to_path_buf())
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                match paths.await {
+                    Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                    _ => None,
+                }
+            }
         };
-        let destination = self.services.files.browser(target_side).destination();
-        self.enqueue_batch(side, entries, destination, window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let directory = choose_directory.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.services.files.download_picker_open = false;
+                if let Some(directory) = directory {
+                    this.enqueue_batch(FileSide::Remote, entries, directory, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 功能：为无系统弹窗的原生回归窗口提供一次选目录结果；时间：2026-12-10；作者：lq。
+    #[cfg(feature = "ui-tests")]
+    pub(crate) fn simulate_download_directory(&mut self, directory: Option<PathBuf>) {
+        self.services.files.download_picker_response = Some(directory);
     }
 
     /// 功能：系统拖入路径直接进入上传队列，文件属性与递归预检留在后台；时间：2026-11-24；作者：lq。
@@ -830,15 +915,7 @@ impl ServerWorkspace {
             browser.visible_entries(self.services.show_hidden).len(),
             browser.selection.len()
         );
-        let target = self
-            .services
-            .files
-            .browser(if side == FileSide::Local {
-                FileSide::Remote
-            } else {
-                FileSide::Local
-            })
-            .destination();
+        let remote_target = self.services.files.remote.destination();
         let files = self.directory_list(side, cx);
         let drop_view = cx.entity();
         let directory = browser.destination();
@@ -924,13 +1001,16 @@ impl ServerWorkspace {
                         .label(if side == FileSide::Local {
                             "上传 →"
                         } else {
-                            "← 下载"
+                            "← 下载…"
                         })
-                        // 功能：上传前明确同名处理规则，拖放与按钮共用后台提交；时间：2026-11-16；作者：lq。
+                        // 功能：提示上传同名规则与下载目录选择；时间：2026-12-10；作者：lq。
                         .tooltip(if side == FileSide::Local {
-                            format!("上传到 {}；同名文件覆盖，文件夹合并", target.display())
+                            format!(
+                                "上传到 {}；同名文件覆盖，文件夹合并",
+                                remote_target.display()
+                            )
                         } else {
-                            format!("下载到 {}", target.display())
+                            "选择本地下载目录".into()
                         })
                         .disabled(browser.selection.is_empty())
                         .on_click(cx.listener(
@@ -1145,10 +1225,7 @@ impl ServerWorkspace {
                             } else {
                                 "显示本地"
                             })
-                            .tooltip(format!(
-                                "切换本地列表 · 下载目录：{}",
-                                files.local.current.display()
-                            ))
+                            .tooltip("切换本地文件列表")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.services.files.show_local = !this.services.files.show_local;
                                 this.sync_remote_tree(window, cx);
@@ -1166,59 +1243,8 @@ impl ServerWorkspace {
                                 this.rebuild_remote_tree(false, cx);
                                 cx.notify();
                             })),
-                    )
-                    .child(
-                        Button::new("toggle-file-tools")
-                            .ghost()
-                            .xsmall()
-                            .icon(UiIcon::Ellipsis)
-                            .tooltip("远程文件操作")
-                            .selected(self.services.show_file_tools)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.services.show_file_tools = !this.services.show_file_tools;
-                                cx.notify();
-                            })),
                     ),
             )
-            .when(self.services.show_file_tools, |v| {
-                v.child(
-                    h_flex()
-                        .px_2()
-                        .py_1()
-                        .gap_1()
-                        .flex_wrap()
-                        .child(
-                            div().w(px(180.)).child(
-                                Input::new(&self.services.target)
-                                    .small()
-                                    .aria_label("远程目标名称或权限"),
-                            ),
-                        )
-                        .children(
-                            [
-                                ("mkdir", "新建目录"),
-                                ("rename", "重命名"),
-                                ("chmod", "权限"),
-                                ("remove", "删除…"),
-                            ]
-                            .into_iter()
-                            .map(|(action, label)| {
-                                Button::new(action)
-                                    .small()
-                                    .ghost()
-                                    .label(label)
-                                    .disabled(
-                                        self.services.busy
-                                            || (action != "mkdir"
-                                                && self.services.files.remote.selection.len() != 1),
-                                    )
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.file_operation(action, window, cx)
-                                    }))
-                            }),
-                        ),
-                )
-            })
             .child(div().flex_1().min_h_0().child(if files.show_local {
                 h_resizable("server-file-split")
                     .child(

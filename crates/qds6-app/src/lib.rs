@@ -1436,6 +1436,7 @@ impl Render for Workbench {
 pub fn run() {
     gpui_kit::application().with_assets(AppAssets).run(|cx| {
         gpui_kit::init(cx);
+        terminal_view::bind_keys(cx);
         // 功能：快捷打开沿用平台主修饰键；时间：2026-11-27；作者：lq。
         let [quit, close, new, save, quick] = if cfg!(target_os = "macos") {
             ["cmd-q", "cmd-w", "cmd-n", "cmd-s", "cmd-k"]

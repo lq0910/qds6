@@ -52,12 +52,10 @@ pub(super) struct ServerFiles {
     pub(super) local_directory: Entity<InputState>,
     pub(super) show_hidden: bool,
     pub(super) remote_path: Entity<InputState>,
-    pub(super) target: Entity<InputState>,
     pub(super) remote_editor: Entity<EditorState>,
     pub(super) remote_document: Option<RemoteDocument>,
     pub remote_dirty: bool,
     pub(super) transfer: sftp::Transfer,
-    pub(super) show_file_tools: bool,
     pub(super) _editor_subscription: Subscription,
 }
 
@@ -155,13 +153,10 @@ impl ServerWorkspace {
                 }),
                 show_hidden: false,
                 remote_path: cx.new(|cx| InputState::new(window, cx).default_value(".")),
-                target: cx
-                    .new(|cx| InputState::new(window, cx).placeholder("目标名称 / 八进制权限")),
                 remote_editor,
                 remote_document: None,
                 remote_dirty: false,
                 transfer: Default::default(),
-                show_file_tools: false,
                 _editor_subscription: subscription,
             },
             profile,
@@ -412,113 +407,6 @@ impl ServerWorkspace {
                 this.services.remote_dirty = false;
                 this.status =
                     "远程文件已保存 · 已请求服务器原子重命名，跨客户端仍存在提交竞争窗口".into();
-            },
-            window,
-            cx,
-        );
-    }
-
-    /// 功能：上传下载默认拒绝覆盖，删除确认且只支持空目录；时间：2026-11-10；作者：lq。
-    fn file_operation(
-        &mut self,
-        action: &'static str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if action == "remove" {
-            let Some(path) = self
-                .services
-                .files
-                .remote
-                .selected
-                .as_ref()
-                .map(|entry| entry.path.clone())
-            else {
-                return;
-            };
-            let description = path.display().to_string();
-            let answer = window.prompt(
-                PromptLevel::Warning,
-                "删除远程选中项？",
-                Some(&description),
-                &["取消", "删除"],
-                cx,
-            );
-            cx.spawn_in(window, async move |this, cx| {
-                if answer.await == Ok(1) {
-                    let _ = this.update_in(cx, |this, window, cx| {
-                        this.perform_file_operation("confirmed-remove", Some(path), window, cx)
-                    });
-                }
-            })
-            .detach();
-        } else {
-            self.perform_file_operation(action, None, window, cx);
-        }
-    }
-
-    /// 功能：后台串行文件操作与明确取消状态，失败不丢弃旧列表；时间：2026-11-10；作者：lq。
-    fn perform_file_operation(
-        &mut self,
-        action: &'static str,
-        confirmed_path: Option<PathBuf>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(client) = self.services.sftp.clone() else {
-            return;
-        };
-        // 功能：删除确认冻结原路径；目录重命名发生在父目录，避免误移动进自身；时间：2026-11-11；作者：lq。
-        let selected = confirmed_path.or_else(|| {
-            self.services
-                .files
-                .remote
-                .selected
-                .as_ref()
-                .map(|entry| entry.path.clone())
-        });
-        let directory = if action == "rename" {
-            selected
-                .as_ref()
-                .and_then(|path| path.parent())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| self.services.files.remote.destination())
-        } else {
-            self.services.files.remote.destination()
-        };
-        let target = self.services.target.read(cx).value().to_string();
-        self.service_job(
-            "正在操作远程文件…",
-            move || {
-                let client = client.lock().map_err(|_| "SFTP 状态异常")?;
-                let target_path = || -> Result<PathBuf, String> {
-                    if target.is_empty()
-                        || target.contains('/')
-                        || target == "."
-                        || target == ".."
-                        || target.contains('\0')
-                    {
-                        Err("目标名称应为单个文件名，不能包含路径".into())
-                    } else {
-                        Ok(directory.join(&target))
-                    }
-                };
-                match action {
-                    "mkdir" => client.mkdir(&target_path()?),
-                    "rename" => {
-                        client.rename(&selected.ok_or("请先选择远程文件")?, &target_path()?)
-                    }
-                    "chmod" => client.chmod(
-                        &selected.ok_or("请先选择远程文件")?,
-                        u32::from_str_radix(&target, 8).map_err(|_| "请输入八进制权限，如 0644")?,
-                    ),
-                    "confirmed-remove" => client.remove(&selected.ok_or("请先选择远程文件")?),
-                    _ => Err("未知文件操作".into()),
-                }
-            },
-            |this, _, window, cx| {
-                this.status = "文件操作成功".into();
-                this.refresh_remote(window, cx);
             },
             window,
             cx,

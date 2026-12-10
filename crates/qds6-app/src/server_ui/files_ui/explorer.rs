@@ -3,6 +3,7 @@ use super::*;
 // 功能：为远程文件行提供原生右键操作菜单；时间：2026-12-10；作者：lq。
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::{ScrollableMask, Scrollbar, ScrollbarMode};
+use operations::RemoteFileEdit;
 
 impl FileBrowser {
     /// 功能：详情列表仅列出当前目录直接子项，隐藏过滤同时约束多选范围；时间：2026-11-11；作者：lq。
@@ -99,7 +100,9 @@ impl ServerWorkspace {
         window: &mut Window,
         cx: &mut Context<PopupMenu>,
     ) -> PopupMenu {
-        let busy = view.read(cx).services.busy;
+        let services = &view.read(cx).services;
+        let busy = services.busy;
+        let connected = services.sftp.is_some();
         view.update(cx, |this, cx| {
             let browser = &mut this.services.files.remote;
             browser.selection.clear();
@@ -139,46 +142,52 @@ impl ServerWorkspace {
 
         let download_view = view.clone();
         let download_entry = entry.clone();
-        let destination = view.read(cx).services.files.local.destination();
         menu = menu.item(
-            PopupMenuItem::new("下载到本地")
-                .disabled(busy || entry.symlink)
+            PopupMenuItem::new("下载到本地…")
+                .disabled(!connected || entry.symlink)
                 .on_click(move |_, window, cx| {
                     download_view.update(cx, |this, cx| {
-                        this.enqueue_transfer(
-                            FileSide::Remote,
-                            download_entry.clone(),
-                            destination.clone(),
-                            window,
-                            cx,
-                        );
+                        this.choose_download_directory(vec![download_entry.clone()], window, cx);
                     })
                 }),
         );
 
-        let rename_view = view.clone();
-        let rename_name = entry.name.clone();
-        menu =
-            menu.separator()
-                .item(PopupMenuItem::new("重命名…").disabled(busy).on_click(
-                    move |_, window, cx| {
-                        rename_view.update(cx, |this, cx| {
-                            this.services.target.update(cx, |input, cx| {
-                                input.set_value(rename_name.clone(), window, cx);
-                            });
-                            this.services.show_file_tools = true;
-                            this.status = "编辑名称后点击“重命名”".into();
-                            cx.notify();
-                        })
-                    },
-                ));
-
-        let remove_view = view;
+        // 功能：编辑和删除都使用右键命中的路径；时间：2026-12-10；作者：lq。
+        menu = Self::remote_create_menu(menu.separator(), &view, cx).separator();
+        let directory = entry
+            .path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        for (edit, label, disabled) in [
+            (RemoteFileEdit::Rename(entry.clone()), "重命名…", false),
+            (
+                RemoteFileEdit::Permissions(entry.clone()),
+                "修改权限…",
+                entry.symlink,
+            ),
+        ] {
+            let view = view.downgrade();
+            let directory = directory.clone();
+            menu = menu.item(
+                PopupMenuItem::new(label)
+                    .disabled(busy || !connected || disabled)
+                    .on_click(move |_, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.open_remote_file_edit(edit.clone(), directory.clone(), window, cx);
+                        });
+                    }),
+            );
+        }
+        let remove_view = view.downgrade();
+        let path = entry.path;
         menu.item(
             PopupMenuItem::new("删除…")
-                .disabled(busy)
+                .disabled(busy || !connected)
                 .on_click(move |_, window, cx| {
-                    remove_view.update(cx, |this, cx| this.file_operation("remove", window, cx))
+                    let _ = remove_view.update(cx, |this, cx| {
+                        this.confirm_remote_remove(path.clone(), window, cx);
+                    });
                 }),
         )
     }
@@ -391,7 +400,10 @@ impl ServerWorkspace {
                     .when(count > 0, |v| v.child(div().flex_1().min_h_0().child(list))),
             )
             .into_any_element();
-        div()
+        // 功能：远程列表留白也接受右键，在空目录中可以直接创建项目；时间：2026-12-10；作者：lq。
+        let area = div()
+            .id(SharedString::from(format!("file-list-area-{}", side.id())))
+            .test_support()
             .relative()
             .size_full()
             .child(content)
@@ -446,8 +458,14 @@ impl ServerWorkspace {
                             .viewport_from_layout()
                             .mode(ScrollbarMode::Always),
                     ),
-            )
-            .into_any_element()
+            );
+        if side == FileSide::Remote {
+            let view = cx.entity();
+            area.context_menu(move |menu, _, cx| Self::remote_create_menu(menu, &view, cx))
+                .into_any_element()
+        } else {
+            area.into_any_element()
+        }
     }
 
     /// 功能：多选行、文件属性、双击进入与双向批量拖放共享当前目录快照；时间：2026-11-11；作者：lq。

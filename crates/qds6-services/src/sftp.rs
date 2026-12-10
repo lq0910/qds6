@@ -284,6 +284,21 @@ impl Client {
             .map_err(|_| "创建远程目录失败".into())
     }
 
+    /// 功能：独占创建空文件，文件名保留后缀且已存在的路径不会被覆盖；时间：2026-12-10；作者：lq。
+    pub fn create_file(&self, path: &Path) -> Result<(), String> {
+        let mut file = self
+            .sftp
+            .open_mode(
+                path,
+                OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE,
+                0o600,
+                OpenType::File,
+            )
+            .map_err(|_| "创建远程文件失败，请检查权限和目标是否已存在")?;
+        file.close()
+            .map_err(|_| "无法确认新文件已关闭，请刷新目录后检查".into())
+    }
+
     /// 功能：在独立 SFTP v3 子通道协商并调用 OpenSSH posix-rename 扩展；无能力则明确失败；时间：2026-11-10；作者：lq。
     fn posix_replace(&self, source: &Path, target: &Path) -> Result<(), String> {
         self.open_posix_rename()?.replace(source, target)

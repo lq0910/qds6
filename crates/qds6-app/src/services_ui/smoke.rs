@@ -343,7 +343,9 @@ pub fn run_service_ui_smoke() {
         "replace selected transfer 中文\n"
     );
     assert!(cx.update(|cx| first.read(cx).status.to_string().contains("已完成")));
-    // 功能：按钮下载明确传入本地当前目录；时间：2026-11-11；作者：lq。
+    // 功能：下载按钮先选择目标目录，并写入与本地浏览位置不同的目录；时间：2026-12-10；作者：lq。
+    let picked_download = files_root.join("自选下载位置");
+    std::fs::create_dir(&picked_download).unwrap();
     cx.update_window(handle, |_, window, cx| {
         let target = first
             .read(cx)
@@ -357,15 +359,19 @@ pub fn run_service_ui_smoke() {
             first
                 .read(cx)
                 .file_row(true, &remote_root.join("服务器目录/按钮上传.txt"), cx);
+        first.update(cx, |server, _| {
+            server.simulate_download_directory(Some(picked_download.clone()));
+        });
         window.click(source, cx);
         window.click("download", cx);
     })
     .unwrap();
     settle(&mut cx, handle, &view);
     assert_eq!(
-        std::fs::read_to_string(files_root.join("下载内容/按钮上传.txt")).unwrap(),
+        std::fs::read_to_string(picked_download.join("按钮上传.txt")).unwrap(),
         "replace selected transfer 中文\n"
     );
+    assert!(!files_root.join("下载内容/按钮上传.txt").exists());
     // 功能：模拟其他远程操作占用任务槽后，以原生拖动验证排队和清空；时间：2026-11-11；作者：lq。
     cx.update_window(handle, |_, window, cx| {
         window.click("parent-directory-remote", cx);
