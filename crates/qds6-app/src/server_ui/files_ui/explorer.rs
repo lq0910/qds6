@@ -1,5 +1,7 @@
 //! 功能：双列表目录导航、详情表格和当前层级批量传输；时间：2026-11-12；作者：lq。
 use super::*;
+// 功能：为远程文件行提供原生右键操作菜单；时间：2026-12-10；作者：lq。
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::{ScrollableMask, Scrollbar, ScrollbarMode};
 
 impl FileBrowser {
@@ -89,6 +91,98 @@ impl FileBrowser {
 }
 
 impl ServerWorkspace {
+    /// 功能：右键命中项立即成为唯一选择，并按文件类型提供远程常用操作；时间：2026-12-10；作者：lq。
+    fn remote_entry_context_menu(
+        mut menu: PopupMenu,
+        view: Entity<Self>,
+        entry: sftp::Entry,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        let busy = view.read(cx).services.busy;
+        view.update(cx, |this, cx| {
+            let browser = &mut this.services.files.remote;
+            browser.selection.clear();
+            browser.selection.insert(entry.path.clone());
+            browser.anchor = Some(entry.path.clone());
+            browser.selected = Some(entry.clone());
+            browser.focus.focus(window, cx);
+            cx.notify();
+        });
+
+        if !entry.symlink {
+            let open_view = view.clone();
+            let open_entry = entry.clone();
+            menu = menu.item(
+                PopupMenuItem::new(if entry.directory {
+                    "进入文件夹"
+                } else {
+                    "打开文件"
+                })
+                .disabled(busy)
+                .on_click(move |_, window, cx| {
+                    open_view.update(cx, |this, cx| {
+                        if open_entry.directory {
+                            this.navigate_directory(
+                                FileSide::Remote,
+                                open_entry.path.clone(),
+                                window,
+                                cx,
+                            );
+                        } else {
+                            this.open_remote(open_entry.path.clone(), window, cx);
+                        }
+                    })
+                }),
+            );
+        }
+
+        let download_view = view.clone();
+        let download_entry = entry.clone();
+        let destination = view.read(cx).services.files.local.destination();
+        menu = menu.item(
+            PopupMenuItem::new("下载到本地")
+                .disabled(busy || entry.symlink)
+                .on_click(move |_, window, cx| {
+                    download_view.update(cx, |this, cx| {
+                        this.enqueue_transfer(
+                            FileSide::Remote,
+                            download_entry.clone(),
+                            destination.clone(),
+                            window,
+                            cx,
+                        );
+                    })
+                }),
+        );
+
+        let rename_view = view.clone();
+        let rename_name = entry.name.clone();
+        menu =
+            menu.separator()
+                .item(PopupMenuItem::new("重命名…").disabled(busy).on_click(
+                    move |_, window, cx| {
+                        rename_view.update(cx, |this, cx| {
+                            this.services.target.update(cx, |input, cx| {
+                                input.set_value(rename_name.clone(), window, cx);
+                            });
+                            this.services.show_file_tools = true;
+                            this.status = "编辑名称后点击“重命名”".into();
+                            cx.notify();
+                        })
+                    },
+                ));
+
+        let remove_view = view;
+        menu.item(
+            PopupMenuItem::new("删除…")
+                .disabled(busy)
+                .on_click(move |_, window, cx| {
+                    remove_view.update(cx, |this, cx| this.file_operation("remove", window, cx))
+                }),
+        )
+    }
+
     /// 功能：进入目录时更新地址并清空跨层级选择；时间：2026-11-12；作者：lq。
     pub(super) fn navigate_directory(
         &mut self,
@@ -371,6 +465,8 @@ impl ServerWorkspace {
         let selected = browser.selection.contains(&entry.path);
         let down = entry.clone();
         let clicked = entry.clone();
+        let context_entry = entry.clone();
+        let context_view = view.clone();
         let drag_view = view.clone();
         let row = h_flex()
             .id((
@@ -490,38 +586,65 @@ impl ServerWorkspace {
         if entry.directory && !entry.symlink {
             // 功能：系统文件拖到远端文件夹行时以该子目录为落点；时间：2026-11-24；作者：lq。
             let external_directory = entry.path.clone();
-            row.can_drop(move |data, _, _| {
-                (side == FileSide::Remote && data.is::<ExternalPaths>())
-                    || data
-                        .downcast_ref::<FileDrag>()
-                        .is_some_and(|d| d.owner == owner && d.side != side)
-            })
-            .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().accent))
-            .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
-                if side == FileSide::Remote {
+            let row = row
+                .can_drop(move |data, _, _| {
+                    (side == FileSide::Remote && data.is::<ExternalPaths>())
+                        || data
+                            .downcast_ref::<FileDrag>()
+                            .is_some_and(|d| d.owner == owner && d.side != side)
+                })
+                .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().accent))
+                .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                    if side == FileSide::Remote {
+                        cx.stop_propagation();
+                        this.enqueue_external_upload(paths, external_directory.clone(), window, cx);
+                    }
+                }))
+                .drag_over::<FileDrag>(|style, _, _, cx| {
+                    style
+                        .bg(cx.theme().accent)
+                        .border_1()
+                        .border_color(cx.theme().primary)
+                })
+                .on_drop(cx.listener(move |this, drag: &FileDrag, window, cx| {
                     cx.stop_propagation();
-                    this.enqueue_external_upload(paths, external_directory.clone(), window, cx);
-                }
-            }))
-            .drag_over::<FileDrag>(|style, _, _, cx| {
-                style
-                    .bg(cx.theme().accent)
-                    .border_1()
-                    .border_color(cx.theme().primary)
-            })
-            .on_drop(cx.listener(move |this, drag: &FileDrag, window, cx| {
-                cx.stop_propagation();
-                this.enqueue_batch(
-                    drag.side,
-                    drag.entries.borrow().clone(),
-                    entry.path.clone(),
-                    window,
-                    cx,
-                );
-            }))
-            .into_any_element()
+                    this.enqueue_batch(
+                        drag.side,
+                        drag.entries.borrow().clone(),
+                        entry.path.clone(),
+                        window,
+                        cx,
+                    );
+                }));
+            if side == FileSide::Remote {
+                row.context_menu(move |menu, window, cx| {
+                    Self::remote_entry_context_menu(
+                        menu,
+                        context_view.clone(),
+                        context_entry.clone(),
+                        window,
+                        cx,
+                    )
+                })
+                .into_any_element()
+            } else {
+                row.into_any_element()
+            }
         } else {
-            row.into_any_element()
+            if side == FileSide::Remote {
+                row.context_menu(move |menu, window, cx| {
+                    Self::remote_entry_context_menu(
+                        menu,
+                        context_view.clone(),
+                        context_entry.clone(),
+                        window,
+                        cx,
+                    )
+                })
+                .into_any_element()
+            } else {
+                row.into_any_element()
+            }
         }
     }
 }
