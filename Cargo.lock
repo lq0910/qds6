@@ -6063,6 +6063,7 @@ dependencies = [
  "rand 0.8.8",
  "reqwest",
  "rust_xlsxwriter",
+ "security-framework 3.7.0",
  "semver",
  "serde",
  "serde_json",

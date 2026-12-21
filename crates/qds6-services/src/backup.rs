@@ -1,17 +1,18 @@
 //! 功能：有界原生配置导出、Argon2id + XChaCha20-Poly1305 备份及事务恢复；时间：2026-11-10；作者：lq。
 
+use crate::credentials::{BackupCredentialError, CredentialStore};
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
     aead::{Aead, KeyInit, Payload},
 };
-use qds6_core::ConnectionProfile;
+use qds6_core::{ConnectionProfile, CredentialRef};
 use qds6_storage::ProfileStore;
 use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet, VecDeque},
     fs::{File, OpenOptions},
     io::{Read, Write},
     path::Path,
@@ -33,6 +34,105 @@ pub struct Configuration {
     pub profiles: Vec<ConnectionProfile>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub secrets: std::collections::BTreeMap<Uuid, String>,
+}
+
+/// 功能：备份只保留已读取的凭据，待授权记录必须经过逐项确认；时间：2026-12-21；作者：lq。
+pub struct BackupCredentials {
+    pub config: Configuration,
+    pending: VecDeque<PendingCredential>,
+    unavailable: usize,
+}
+
+/// 功能：同一钥匙串引用只请求一次，读取成功后填充关联的全部连接；时间：2026-12-21；作者：lq。
+struct PendingCredential {
+    reference: CredentialRef,
+    name: String,
+    profiles: Vec<Uuid>,
+}
+
+impl BackupCredentials {
+    /// 功能：静默检查所有连接的凭据，不因遇到首项未授权而漏掉其余可读项；时间：2026-12-21；作者：lq。
+    pub fn collect(profiles: &[ConnectionProfile]) -> Result<Self, String> {
+        Self::collect_using(profiles, CredentialStore::get_for_backup)
+    }
+
+    /// 功能：按初次出现的顺序检查去重后的凭据引用；时间：2026-12-21；作者：lq。
+    fn collect_using(
+        profiles: &[ConnectionProfile],
+        read: impl Fn(&CredentialRef, bool) -> Result<Zeroizing<String>, BackupCredentialError>,
+    ) -> Result<Self, String> {
+        let mut result = Self {
+            config: Configuration::new(profiles),
+            pending: VecDeque::new(),
+            unavailable: 0,
+        };
+        result.config.validate()?;
+        let mut entries: Vec<PendingCredential> = Vec::new();
+        let mut indices = HashMap::new();
+        for profile in profiles {
+            if let Some(reference) = &profile.credential {
+                let index = *indices.entry(reference.0).or_insert_with(|| {
+                    entries.push(PendingCredential {
+                        reference: reference.clone(),
+                        name: profile.name.clone(),
+                        profiles: Vec::new(),
+                    });
+                    entries.len() - 1
+                });
+                entries[index].profiles.push(profile.id);
+            }
+        }
+        for entry in entries {
+            match read(&entry.reference, false) {
+                Ok(secret) => result.add_secret(entry, &secret),
+                Err(BackupCredentialError::AuthorizationRequired) => {
+                    result.pending.push_back(entry)
+                }
+                Err(_) => result.unavailable += entry.profiles.len(),
+            }
+        }
+        Ok(result)
+    }
+
+    /// 功能：用户明确确认后仅交互读取当前显示的一个钥匙串条目；时间：2026-12-21；作者：lq。
+    pub fn authorize_next(&mut self) {
+        self.authorize_next_using(CredentialStore::get_for_backup);
+    }
+
+    /// 功能：本次拒绝或失败的条目计入未读，不在后台重试或自动弹下一个；时间：2026-12-21；作者：lq。
+    fn authorize_next_using(
+        &mut self,
+        read: impl FnOnce(&CredentialRef, bool) -> Result<Zeroizing<String>, BackupCredentialError>,
+    ) {
+        if let Some(entry) = self.pending.pop_front() {
+            match read(&entry.reference, true) {
+                Ok(secret) => self.add_secret(entry, &secret),
+                Err(_) => self.unavailable += entry.profiles.len(),
+            }
+        }
+    }
+
+    /// 功能：只在本次备份配置中保留已通过系统授权的秘密；时间：2026-12-21；作者：lq。
+    fn add_secret(&mut self, entry: PendingCredential, secret: &str) {
+        for id in entry.profiles {
+            self.config.secrets.insert(id, secret.to_owned());
+        }
+    }
+
+    /// 功能：给确认框显示当前等待授权的连接名和缺失凭据的连接数；时间：2026-12-21；作者：lq。
+    pub fn next_name(&self) -> Option<&str> {
+        self.pending.front().map(|entry| entry.name.as_str())
+    }
+
+    /// 功能：按连接数汇报待授权记录，包含共用凭据引用的连接；时间：2026-12-21；作者：lq。
+    pub fn pending_count(&self) -> usize {
+        self.pending.iter().map(|entry| entry.profiles.len()).sum()
+    }
+
+    /// 功能：明确汇报缺失、被拒或不可读的凭据数量；时间：2026-12-21；作者：lq。
+    pub fn unavailable_count(&self) -> usize {
+        self.unavailable
+    }
 }
 
 /// 功能：固定算法的加密容器，不允许外部输入控制 KDF 资源消耗；时间：2026-11-10；作者：lq。
@@ -104,20 +204,6 @@ impl Configuration {
             profiles,
             secrets: Default::default(),
         }
-    }
-
-    /// 功能：仅显式选择时从 Keychain 收集可移植密码，Agent/私钥文件不包含；时间：2026-11-10；作者：lq。
-    pub fn with_credentials(profiles: &[ConnectionProfile]) -> Result<Self, String> {
-        let mut config = Self::new(profiles);
-        for profile in profiles {
-            if let Some(reference) = &profile.credential {
-                config.secrets.insert(
-                    profile.id,
-                    crate::credentials::CredentialStore::get(reference)?.to_string(),
-                );
-            }
-        }
-        Ok(config)
     }
 
     /// 功能：恢复预览前校验版本、数量、连接与依赖引用；时间：2026-11-10；作者：lq。
@@ -268,9 +354,7 @@ pub fn encode(config: &Configuration, password: Option<&str>) -> Result<Vec<u8>,
         }
         return Ok(plain.to_vec());
     };
-    if password.chars().count() < 8 || password.len() > 1024 {
-        return Err("备份口令需 8 个字符以上且不超过 1024 字节".into());
-    }
+    validate_export_password(password)?;
     let mut salt = [0; 16];
     let mut nonce = [0; 24];
     OsRng.fill_bytes(&mut salt);
@@ -294,6 +378,14 @@ pub fn encode(config: &Configuration, password: Option<&str>) -> Result<Vec<u8>,
         ciphertext: STANDARD.encode(encrypted),
     })
     .map_err(|_| "容器编码失败".into())
+}
+
+/// 功能：在弹出保存或钥匙串授权对话框之前复用加密口令校验；时间：2026-12-21；作者：lq。
+pub fn validate_export_password(password: &str) -> Result<(), String> {
+    if password.len() > 1024 || password.chars().count() < 8 {
+        return Err("备份口令至少需要 8 个字符，最多 1024 字节".into());
+    }
+    Ok(())
 }
 
 /// 功能：先验证容器边界再认证解密，错误口令与篡改均无写入；时间：2026-11-10；作者：lq。
@@ -368,6 +460,66 @@ pub fn snapshot_name() -> String {
 mod tests {
     use super::*;
     use qds6_core::Protocol;
+
+    /// 功能：备份预检只静默读取，逐项授权仅处理当前条目，重复引用不重复询问；时间：2026-12-21；作者：lq。
+    #[test]
+    fn backup_reads_available_credentials_and_authorizes_only_one_item() {
+        let make_profile = |name: &str, reference: &CredentialRef| {
+            let mut profile = ConnectionProfile::new(Protocol::Ssh);
+            profile.name = name.into();
+            profile.host = "localhost".into();
+            profile.credential = Some(reference.clone());
+            profile
+        };
+        let first = CredentialRef(Uuid::new_v4());
+        let available = CredentialRef(Uuid::new_v4());
+        let second = CredentialRef(Uuid::new_v4());
+        let missing = CredentialRef(Uuid::new_v4());
+        let profiles = [
+            make_profile("first", &first),
+            make_profile("available", &available),
+            make_profile("shared", &first),
+            make_profile("second", &second),
+            make_profile("missing", &missing),
+        ];
+        let reads = std::cell::RefCell::new(Vec::new());
+        let mut credentials = BackupCredentials::collect_using(&profiles, |reference, prompt| {
+            assert!(!prompt);
+            reads.borrow_mut().push(reference.clone());
+            if reference == &available {
+                Ok(Zeroizing::new("already-authorized".into()))
+            } else if reference == &missing {
+                Err(BackupCredentialError::Missing)
+            } else {
+                Err(BackupCredentialError::AuthorizationRequired)
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            reads.into_inner(),
+            [first.clone(), available, second.clone(), missing]
+        );
+        assert_eq!(credentials.config.secrets.len(), 1);
+        assert_eq!(credentials.next_name(), Some("first"));
+        assert_eq!(credentials.pending_count(), 3);
+        assert_eq!(credentials.unavailable_count(), 1);
+
+        credentials.authorize_next_using(|reference, prompt| {
+            assert!(prompt && reference == &first);
+            Ok(Zeroizing::new("newly-authorized".into()))
+        });
+        assert_eq!(credentials.config.secrets.len(), 3);
+        assert_eq!(credentials.next_name(), Some("second"));
+        assert_eq!(credentials.pending_count(), 1);
+        credentials.authorize_next_using(|reference, prompt| {
+            assert!(prompt && reference == &second);
+            Err(BackupCredentialError::Unavailable)
+        });
+        assert_eq!(credentials.pending_count(), 0);
+        assert_eq!(credentials.unavailable_count(), 2);
+        assert_eq!(credentials.config.profiles.len(), profiles.len());
+        assert_eq!(credentials.config.secrets.len(), 3);
+    }
 
     /// 功能：验证错误口令、篡改、schema、失败回滚及幂等合并；时间：2026-11-10；作者：lq。
     #[test]

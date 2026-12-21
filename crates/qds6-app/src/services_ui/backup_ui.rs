@@ -1,6 +1,27 @@
 //! 功能：按任务组织配置导出、外部导入、恢复和本机回滚；时间：2026-11-11；作者：lq。
 
 use super::*;
+use qds6_services::backup::BackupCredentials;
+
+/// 功能：保存选择和授权确认复用同一个导出请求，口令在请求释放时清零；时间：2026-12-21；作者：lq。
+struct BackupExport {
+    path: PathBuf,
+    password: Option<Zeroizing<String>>,
+    include_credentials: bool,
+}
+
+/// 功能：每次后台步骤只能静默检查、授权一项或写入用户选定的范围；时间：2026-12-21；作者：lq。
+enum BackupExportStep {
+    Collect,
+    AuthorizeNext(BackupCredentials),
+    WriteAvailable(BackupCredentials),
+}
+
+/// 功能：区分写入结果和凭据备份确认，明确汇报未包含的凭据；时间：2026-12-21；作者：lq。
+enum BackupExportResult {
+    Written { path: PathBuf, omitted: usize },
+    Review(BackupExport, BackupCredentials),
+}
 
 // 功能：通过平台对话框响应验证选择、取消和预览失效，不读取用户文件；时间：2026-11-11；作者：lq。
 #[cfg(all(test, feature = "ui-tests"))]
@@ -80,6 +101,99 @@ mod tests {
         })
         .unwrap();
         assert!(!cx.did_prompt_for_paths());
+        drop(cx);
+        std::fs::remove_dir_all(temporary).unwrap();
+    }
+
+    /// 功能：空路径可直接打开系统保存面板，取消不写文件，配置导出不访问凭据；时间：2026-12-21；作者：lq。
+    #[test]
+    fn backup_export_uses_save_panel_and_excludes_credentials() {
+        let temporary =
+            std::env::temp_dir().join(format!("qds6-export-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&temporary).unwrap();
+        let mut cx = TestAppContext::single();
+        cx.skip_drawing();
+        cx.update(gpui_kit::init);
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    Workbench::new_with_store(
+                        Some(temporary.join("connections.sqlite3")),
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |state, cx| {
+                let mut profile = qds6_core::ConnectionProfile::new(qds6_core::Protocol::Ssh);
+                profile.name = "fixture".into();
+                profile.host = "localhost".into();
+                profile.username = "fixture-user".into();
+                profile.credential = Some(qds6_core::CredentialRef(uuid::Uuid::new_v4()));
+                state.profiles = vec![profile];
+                state.services.include_credentials = true;
+                state.export_configuration(false, window, cx);
+            });
+        })
+        .unwrap();
+        cx.simulate_new_path_selection(|_| None);
+        cx.run_until_parked();
+        let selected = temporary.join("连接备份.json");
+        assert!(!selected.exists());
+
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |state, cx| {
+                assert!(!state.services.busy);
+                assert!(
+                    state
+                        .services
+                        .backup_export_path
+                        .read(cx)
+                        .value()
+                        .is_empty()
+                );
+                state.export_configuration(false, window, cx);
+            });
+        })
+        .unwrap();
+        cx.simulate_new_path_selection(|_| Some(selected.clone()));
+        cx.run_until_parked();
+        let config =
+            qds6_services::backup::decode(&std::fs::read(&selected).unwrap(), None).unwrap();
+        assert_eq!(config.profiles.len(), 1);
+        assert!(config.profiles[0].credential.is_none());
+        assert!(config.secrets.is_empty());
+
+        // 功能：模拟钥匙串要求授权后的明确选择，校验降为不含密码时仍生成加密备份；时间：2026-12-21；作者：lq。
+        let encrypted = temporary.join("加密备份.json");
+        let password = "fixture-backup-password";
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |state, cx| {
+                state.services.backup_export_path.update(cx, |input, cx| {
+                    input.set_value(encrypted.display().to_string(), window, cx);
+                });
+                state.services.backup_password.update(cx, |input, cx| {
+                    input.set_value(password, window, cx);
+                });
+                state.export_configuration(true, window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(!encrypted.exists());
+        let (_, detail) = cx.pending_prompt().unwrap();
+        assert!(detail.contains("1 个连接的凭据暂不可读"));
+        cx.simulate_prompt_answer("导出不含密码的备份");
+        cx.run_until_parked();
+        let bytes = std::fs::read(&encrypted).unwrap();
+        assert!(qds6_services::backup::decode(&bytes, None).is_err());
+        let config = qds6_services::backup::decode(&bytes, Some(password)).unwrap();
+        assert_eq!(config.profiles.len(), 1);
+        assert!(config.secrets.is_empty());
         drop(cx);
         std::fs::remove_dir_all(temporary).unwrap();
     }
@@ -210,33 +324,47 @@ impl Workbench {
             v_flex()
                 .gap_2()
                 .child(div().text_xs().child(if mode == 0 {
-                    "保存到文件（绝对路径）"
+                    "保存到文件"
                 } else {
                     "导入 / 备份文件"
                 }))
                 .child(
-                    // 功能：导入和恢复使用系统文件选择器，路径仍可粘贴；时间：2026-11-11；作者：lq。
+                    // 功能：导出打开保存面板，导入和恢复打开文件面板；时间：2026-12-21；作者：lq。
                     h_flex()
                         .gap_2()
                         .child(
                             div().flex_1().min_w_0().child(
-                                Input::new(&self.services.backup_path)
-                                    .id("backup-file-path")
-                                    .aria_label("配置文件路径")
-                                    .disabled(self.services.busy),
+                                Input::new(if mode == 0 {
+                                    &self.services.backup_export_path
+                                } else {
+                                    &self.services.backup_path
+                                })
+                                .id("backup-file-path")
+                                .aria_label(if mode == 0 {
+                                    "保存路径"
+                                } else {
+                                    "配置文件路径"
+                                })
+                                .disabled(self.services.busy),
                             ),
                         )
-                        .when(mode != 0, |row| {
-                            row.child(
-                                Button::new("choose-backup-file")
-                                    .icon(UiIcon::FolderOpen)
-                                    .label("选择文件…")
-                                    .disabled(self.services.busy)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.choose_backup_file(window, cx)
-                                    })),
-                            )
-                        }),
+                        .child(
+                            Button::new("choose-backup-file")
+                                .icon(UiIcon::FolderOpen)
+                                .label(if mode == 0 {
+                                    "选择保存位置…"
+                                } else {
+                                    "选择文件…"
+                                })
+                                .disabled(self.services.busy)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if mode == 0 {
+                                        this.choose_backup_destination(None, window, cx);
+                                    } else {
+                                        this.choose_backup_file(window, cx);
+                                    }
+                                })),
+                        ),
                 ),
         );
         if mode != 1 {
@@ -530,36 +658,231 @@ impl Workbench {
         .detach();
     }
 
-    /// 功能：沿用后台加密与新文件写入，明文导出始终排除凭据；时间：2026-11-11；作者：lq。
+    /// 功能：原生保存面板提供默认文件名，取消时保留输入且不触发备份；时间：2026-12-21；作者：lq。
+    fn choose_backup_destination(
+        &mut self,
+        export: Option<BackupExport>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.services.busy || self.groups.busy {
+            return;
+        }
+        let current = self.services.backup_export_path.read(cx).value();
+        let current = std::path::Path::new(current.as_str());
+        let directory = current
+            .parent()
+            .filter(|path| path.is_absolute())
+            .map(std::path::Path::to_path_buf)
+            .or_else(|| {
+                directories::UserDirs::new()
+                    .map(|dirs| dirs.download_dir().unwrap_or(dirs.home_dir()).to_path_buf())
+            })
+            .unwrap_or_else(std::env::temp_dir);
+        let prefix = if export.as_ref().is_some_and(|job| job.password.is_none()) {
+            "qds6-config"
+        } else {
+            "qds6-backup"
+        };
+        let filename = format!(
+            "{prefix}-{}.json",
+            chrono::Local::now().format("%Y%m%d-%H%M%S")
+        );
+        let filename = current
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&filename);
+        let selection = cx.prompt_for_new_path(&directory, Some(filename));
+        self.services.busy = true;
+        cx.spawn_in(window, async move |this, cx| {
+            let selection = selection.await;
+            let _ = this.update_in(cx, move |this, window, cx| {
+                this.services.busy = false;
+                match selection {
+                    Ok(Ok(Some(path))) => {
+                        this.services.backup_export_path.update(cx, |input, cx| {
+                            input.set_value(path.display().to_string(), window, cx)
+                        });
+                        if let Some(mut export) = export {
+                            export.path = path;
+                            this.run_backup_export(export, BackupExportStep::Collect, window, cx);
+                        }
+                    }
+                    Ok(Ok(None)) => {}
+                    _ => {
+                        this.status = "无法打开保存对话框，请重试或粘贴完整路径".into();
+                        this.error = true;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// 功能：先校验加密口令，留空保存路径时直接打开系统面板；时间：2026-12-21；作者：lq。
     fn export_configuration(
         &mut self,
         encrypted: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.services.busy || self.groups.busy {
+            return;
+        }
+        let password = encrypted
+            .then(|| Zeroizing::new(self.services.backup_password.read(cx).value().to_string()));
+        if let Some(password) = &password
+            && let Err(error) = backup::validate_export_password(password)
+        {
+            self.status = error.into();
+            self.error = true;
+            cx.notify();
+            return;
+        }
+        let path = self.services.backup_export_path.read(cx).value();
+        let export = BackupExport {
+            path: PathBuf::from(path.as_str()),
+            password,
+            include_credentials: encrypted && self.services.include_credentials,
+        };
+        if path.trim().is_empty() {
+            self.choose_backup_destination(Some(export), window, cx);
+        } else {
+            self.run_backup_export(export, BackupExportStep::Collect, window, cx);
+        }
+    }
+
+    /// 功能：后台检查目标、按当前步骤读取凭据并排他写入，缺失时确认导出范围；时间：2026-12-21；作者：lq。
+    fn run_backup_export(
+        &mut self,
+        export: BackupExport,
+        step: BackupExportStep,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let profiles = self.profiles.clone();
-        let include_credentials = encrypted && self.services.include_credentials;
-        let path = PathBuf::from(self.services.backup_path.read(cx).value().as_str());
-        let password = Zeroizing::new(self.services.backup_password.read(cx).value().to_string());
         self.service_job(
             "正在导出…",
             move || {
-                let config = if include_credentials {
-                    Configuration::with_credentials(&profiles)?
+                match std::fs::symlink_metadata(&export.path) {
+                    Ok(_) => return Err("文件已存在，请选择新的保存位置或文件名".into()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return Err("无法访问保存位置，请选择其他目录".into()),
+                }
+                let (credentials, write_confirmed) = match step {
+                    BackupExportStep::Collect if export.include_credentials => {
+                        (Some(BackupCredentials::collect(&profiles)?), false)
+                    }
+                    BackupExportStep::Collect => (None, false),
+                    BackupExportStep::AuthorizeNext(mut credentials) => {
+                        credentials.authorize_next();
+                        (Some(credentials), false)
+                    }
+                    BackupExportStep::WriteAvailable(credentials) => (Some(credentials), true),
+                };
+                let (config, omitted) = if let Some(credentials) = credentials {
+                    let omitted = credentials.pending_count() + credentials.unavailable_count();
+                    if omitted > 0 && !write_confirmed {
+                        return Ok(BackupExportResult::Review(export, credentials));
+                    }
+                    (credentials.config, omitted)
                 } else {
-                    Configuration::new(&profiles)
+                    (Configuration::new(&profiles), 0)
                 };
                 backup::write_new(
-                    &path,
-                    &backup::encode(&config, if encrypted { Some(&password) } else { None })?,
-                )
+                    &export.path,
+                    &backup::encode(
+                        &config,
+                        export.password.as_ref().map(|value| value.as_str()),
+                    )?,
+                )?;
+                Ok(BackupExportResult::Written {
+                    path: export.path,
+                    omitted,
+                })
             },
-            |this, _, _, _| {
-                this.status = "文件已导出；包含范围以所选选项为准，私钥文件未包含".into()
+            |this, result, window, cx| match result {
+                BackupExportResult::Written { path, omitted } => {
+                    this.services.backup_export_path.update(cx, |input, cx| {
+                        input.set_value("", window, cx);
+                    });
+                    this.status = if omitted == 0 {
+                        format!("文件已导出到 {}", path.display()).into()
+                    } else {
+                        format!(
+                            "备份已保存 · {omitted} 个连接的凭据未包含 · {}",
+                            path.display()
+                        )
+                        .into()
+                    };
+                }
+                BackupExportResult::Review(export, credentials) => {
+                    this.confirm_backup_credentials(export, credentials, window, cx);
+                }
             },
             window,
             cx,
         );
+    }
+
+    /// 功能：列出本次含凭据范围，只有明确选择当前项才打开一次系统授权；时间：2026-12-21；作者：lq。
+    fn confirm_backup_credentials(
+        &mut self,
+        export: BackupExport,
+        credentials: BackupCredentials,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let available = credentials.config.secrets.len();
+        let pending = credentials.pending_count();
+        let unavailable = credentials.unavailable_count();
+        let next = credentials.next_name();
+        let write_label = if available == 0 {
+            "导出不含密码的备份"
+        } else {
+            "仅导出已读取的凭据"
+        };
+        let mut detail = format!(
+            "已读取 {available} 个连接的凭据，{pending} 个待授权，{unavailable} 个连接的凭据暂不可读。备份仍会保存全部连接配置。"
+        );
+        let mut buttons = vec!["取消", write_label];
+        if let Some(name) = next {
+            detail.push_str(&format!("\n\n下一项：{name}。选择授权只会询问这一项。"));
+            buttons.push("授权这一项…");
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "确认备份包含的凭据",
+            Some(&detail),
+            &buttons,
+            cx,
+        );
+        self.services.busy = true;
+        cx.spawn_in(window, async move |this, cx| {
+            let choice = answer.await;
+            let _ = this.update_in(cx, move |this, window, cx| {
+                this.services.busy = false;
+                match choice {
+                    Ok(1) => this.run_backup_export(
+                        export,
+                        BackupExportStep::WriteAvailable(credentials),
+                        window,
+                        cx,
+                    ),
+                    Ok(2) => this.run_backup_export(
+                        export,
+                        BackupExportStep::AuthorizeNext(credentials),
+                        window,
+                        cx,
+                    ),
+                    _ => this.status = "已取消备份".into(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// 功能：仅预览所选来源文件，兼容报告和连接清单核对后再写入；时间：2026-11-11；作者：lq。

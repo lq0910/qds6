@@ -51,6 +51,16 @@ Release 包含 arm64 / x86_64 各一份 DMG 和 ZIP、合并的 `SHA256SUMS`、�
 
 本地 `python3 scripts/package-macos.py` 同样默认使用 ad-hoc。正式签名本地命令可使用 `--signing-identity`、`--notary-profile` 和可选 `--signing-keychain`，对应钥匙串需事先配置公证凭据。
 
+#### 本机内测沿用钥匙串授权
+
+2026-12-21，lq。为同一台 Mac 的日常安装包使用固定代码签名证书，让钥匙串在更新前后识别同一个 QDS6。在“钥匙串访问”的证书助理中创建一张专用的自签名代码签名证书，或复用已有的本机代码签名身份。用 `security find-identity -p codesigning` 查看证书指纹。
+
+```sh
+python3 scripts/package-macos.py --local-signing-identity 证书指纹
+```
+
+后续本机打包继续使用同一张证书。从 ad-hoc 或其他证书首次切换时，macOS 可能要求对旧的密码、私钥口令和草稿密钥重新确认。该模式用于本机内测。需要公开分发签名及公证时使用上面的 Developer ID 流程。
+
 ## 验证记录与边界
 
 2026-11-13 已确认 GitHub 最近一次失败运行 `43374812605` 的失败步骤为 `cargo fmt --all -- --check`。本次修正对应格式，并清理严格 Clippy 发现的两个未使用 Excel 导出字段及嵌套条件；Excel 导出已使用原生保存对话框，无需这些闲置字段。

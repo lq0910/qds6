@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import platform
 import plistlib
+import re
 import shutil
 import subprocess
 import tempfile
@@ -52,6 +53,9 @@ def run():
     parser.add_argument("--output", type=Path)
     # 功能：本地保留 ad-hoc 内测，公开下载流程必须提供 Developer ID 和公证配置；时间：2026-11-13；作者：lq。
     parser.add_argument("--signing-identity")
+    # 功能：本机内测可持续使用同一签名证书，让钥匙串识别升级前后的 QDS6；时间：2026-12-21；作者：lq。
+    parser.add_argument("--local-signing-identity", metavar="CERTIFICATE_HASH",
+                        help="使用同一张本机代码签名证书打包，填写证书指纹")
     parser.add_argument("--notary-profile")
     parser.add_argument("--signing-keychain")
     # 功能：日常内测固定构建号，沿用 Cargo 版本与同名输出，正式调整时可显式指定；时间：2026-11-12；作者：lq。
@@ -62,6 +66,11 @@ def run():
         raise SystemExit("Developer ID 签名和 Apple 公证必须同时配置")
     if options.signing_identity and not options.signing_identity.startswith("Developer ID Application: "):
         raise SystemExit("须使用 Developer ID Application 证书")
+    if options.local_signing_identity:
+        if options.signing_identity:
+            raise SystemExit("本机签名和 Developer ID 签名只能选一种")
+        if re.fullmatch(r"[0-9a-fA-F]{40}", options.local_signing_identity) is None:
+            raise SystemExit("本机签名方式需要 40 位十六进制证书指纹")
     if not options.build_number.isascii() or not options.build_number.isdigit():
         raise SystemExit("构建号须为 ASCII 数字")
     # 功能：在对应架构 Mac 上原生打包，检查二进制架构避免错发；时间：2026-11-13；作者：lq。
@@ -125,6 +134,12 @@ def run():
     files = command(["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"]).split("\0")
     # 功能：指纹包含打包脚本，固定版本号下仍可追溯源码和打包流程；时间：2026-11-12；作者：lq。
     source_hashes = {p: sha256(ROOT / p) for p in sorted(set(files)) if p and (ROOT / p).is_file() and (p.startswith(("crates/", "assets/", ".cargo/", "scripts/")) or p in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml"))}
+    # 功能：记录签名模式，便于核对本机升级时的应用身份；时间：2026-12-21；作者：lq。
+    signature = "ad-hoc; no Developer ID / notarization"
+    if options.signing_identity:
+        signature = "Developer ID; hardened runtime; Apple notarization; stapled APP and DMG"
+    elif options.local_signing_identity:
+        signature = "local certificate; no Developer ID / notarization"
     manifest = {
         "description": "功能：未提交工作树与发行构建内容指纹；时间：2026-11-11；作者：lq。",
         "version": version, "channel": "internal", "platform": target_triple,
@@ -137,21 +152,27 @@ def run():
         "binary_sha256_before_bundle_signing": sha256(binary),
         "build": "cargo build -p qds6-app --release --locked (no test features)",
         "rust": command(["rustc", "-Vv"]), "macos": command(["sw_vers"]),
-        # 功能：仅完成后交付的签名与公证模式可进入 Release；时间：2026-11-13；作者：lq。
-        "signature": ("Developer ID; hardened runtime; Apple notarization; stapled APP and DMG"
-                      if options.signing_identity else "ad-hoc; no Developer ID / notarization"),
+        "signature": signature,
         "source_sha256": source_hashes,
     }
     (resources / "build-manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
-    signing = ["--sign", options.signing_identity or "-"]
+    signing = ["--sign", options.signing_identity or options.local_signing_identity or "-"]
     if options.signing_identity:
         signing += ["--timestamp", "--options", "runtime"]
-        if options.signing_keychain:
-            signing += ["--keychain", options.signing_keychain]
     else:
         signing += ["--timestamp=none"]
+    if options.signing_keychain:
+        signing += ["--keychain", options.signing_keychain]
+    requirement = None
+    if options.local_signing_identity:
+        # 功能：本机包的身份绑定指定证书和包名，可跨不同二进制构建延续；时间：2026-12-21；作者：lq。
+        requirement = f'identifier "local.qds6.desktop" and certificate leaf = H"{options.local_signing_identity}"'
+        signing += ["--requirements", f"=designated => {requirement}"]
     print(command(["codesign", "--force", *signing, "--identifier", "local.qds6.desktop", str(app)]))
     print(command(["codesign", "--verify", "--deep", "--strict", "--verbose=2", str(app)]))
+    if requirement:
+        # 功能：核对有效应用签名确实配对指定证书，证书不可用时拒绝生成内测包；时间：2026-12-21；作者：lq。
+        print(command(["codesign", "--verify", "--strict", "--test-requirement", f"={requirement}", str(app)]))
     if options.signing_identity:
         # 功能：先给 APP 装订公证票据，再制作 ZIP 和 DMG，支持离线验证；时间：2026-11-13；作者：lq。
         submission_zip = Path(temporary.name) / "notary-app.zip"

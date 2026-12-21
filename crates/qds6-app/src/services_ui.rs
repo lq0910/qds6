@@ -192,6 +192,8 @@ pub(super) struct ServiceUi {
     // 功能：CSV 导出路径独立于 SFTP，本地路径不再跨任务复用；时间：2026-11-11；作者：lq。
     show_csv_export: bool,
     csv_path: Entity<InputState>,
+    // 功能：导出目标与导入源分别记录，避免将导入文件作为保存目标；时间：2026-12-21；作者：lq。
+    backup_export_path: Entity<InputState>,
     backup_path: Entity<InputState>,
     backup_password: Entity<InputState>,
     preview: Option<Configuration>,
@@ -270,6 +272,8 @@ impl ServiceUi {
             show_database_tools: false,
             show_csv_export: false,
             csv_path: cx.new(|cx| InputState::new(window, cx).placeholder("CSV 保存文件绝对路径")),
+            backup_export_path: cx
+                .new(|cx| InputState::new(window, cx).placeholder("选择保存位置或粘贴完整路径")),
             backup_path,
             backup_password,
             preview: None,
